@@ -1,109 +1,292 @@
 name: Build VCam DEB packages
 
 on:
+  workflow_dispatch:
   push:
     branches: ["main", "master"]
   pull_request:
     branches: ["main", "master"]
-  workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: vcam-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    name: Build rootless and RootHide packages
-    runs-on: macos-14
-    env:
-      THEOS: ${{ github.workspace }}/theos
+    name: Build RootHide and Rootless DEBs
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      # Resolve immutable revisions so cache entries are refreshed automatically
-      # whenever either upstream repository advances.
-      - name: Resolve Theos and SDK revisions
-        id: revisions
+      - name: Harden VCam for iOS 16-18 RootHide & cameracaptured
+        run: |
+          python3 - << 'PY'
+          import plistlib, re
+
+          # 1. Strict daemon-only filters (minimal blast radius: camera daemons + SpringBoard only)
+          with open("vcam.plist", "wb") as f:
+              plistlib.dump({"Filter": {"Executables": ["mediaserverd", "cameracaptured"]}}, f)
+
+          with open("vcam_menu.plist", "wb") as f:
+              plistlib.dump({"Filter": {"Executables": ["SpringBoard"]}}, f)
+
+          # 2. Fix dpkg virtual-package version trap on Dopamine RootHide (ellekit)
+          ctl = open("control", "r", encoding="utf-8").read()
+          ctl_new, n_ctl = re.subn(
+              r"(?m)^Depends:.*$",
+              "Depends: ellekit | mobilesubstrate",
+              ctl,
+              count=1,
+          )
+          assert n_ctl == 1, "Failed to update Depends in control"
+          open("control", "w", encoding="utf-8").write(ctl_new)
+
+          # 3. Include cameracaptured in INSTALL_TARGET_PROCESSES
+          mk = open("Makefile", "r", encoding="utf-8").read()
+          mk_new, n_mk = re.subn(
+              r"(?m)^INSTALL_TARGET_PROCESSES\s*=.*$",
+              "INSTALL_TARGET_PROCESSES = SpringBoard mediaserverd cameracaptured",
+              mk,
+              count=1,
+          )
+          assert n_mk == 1, "Failed to update INSTALL_TARGET_PROCESSES in Makefile"
+          open("Makefile", "w", encoding="utf-8").write(mk_new)
+
+          # 4. Support both cameracaptured (iOS 17/18 arm64e iPhone) and mediaserverd in vcam_shared.m
+          vs = open("vcam_shared.m", "r", encoding="utf-8").read()
+          old_daemons = "static NSArray<NSString *> *VCamCameraDaemonNames(void) {\n    return @[@\"mediaserverd\"];\n}"
+          new_daemons = "static NSArray<NSString *> *VCamCameraDaemonNames(void) {\n    return @[@\"cameracaptured\", @\"mediaserverd\"];\n}"
+          assert vs.count(old_daemons) == 1, "VCamCameraDaemonNames anchor not found"
+          vs = vs.replace(old_daemons, new_daemons, 1)
+
+          old_pick = (
+              '        NSDate *loadedAt = [status[@"daemonLoadedAt"] isKindOfClass:[NSDate class]] ? status[@"daemonLoadedAt"] : nil;\n'
+              '        if (!newestStatus || (loadedAt && (!newestDate || [loadedAt compare:newestDate] == NSOrderedDescending))) {\n'
+              '            newestStatus = status;\n'
+              '            newestDate = loadedAt;\n'
+              '        }'
+          )
+          new_pick = (
+              '        BOOL curAlive = [status[@"daemonLoaded"] boolValue];\n'
+              '        BOOL curFrames = [status[@"cameraFramesSeen"] boolValue];\n'
+              '        BOOL bestAlive = [newestStatus[@"daemonLoaded"] boolValue];\n'
+              '        BOOL bestFrames = [newestStatus[@"cameraFramesSeen"] boolValue];\n'
+              '        NSDate *loadedAt = [status[@"daemonLoadedAt"] isKindOfClass:[NSDate class]] ? status[@"daemonLoadedAt"] : nil;\n'
+              '        BOOL shouldPick = NO;\n'
+              '        if (!newestStatus) {\n'
+              '            shouldPick = YES;\n'
+              '        } else if (curAlive && curFrames && !(bestAlive && bestFrames)) {\n'
+              '            shouldPick = YES;\n'
+              '        } else if (curAlive && !bestAlive) {\n'
+              '            shouldPick = YES;\n'
+              '        } else if (curAlive == bestAlive && curFrames == bestFrames && loadedAt && (!newestDate || [loadedAt compare:newestDate] == NSOrderedDescending)) {\n'
+              '            shouldPick = YES;\n'
+              '        }\n'
+              '        if (shouldPick) {\n'
+              '            newestStatus = status;\n'
+              '            newestDate = loadedAt;\n'
+              '        }'
+          )
+          assert vs.count(old_pick) == 1, "VCamCopyRuntimeStatus pick anchor not found"
+          vs = vs.replace(old_pick, new_pick, 1)
+          open("vcam_shared.m", "w", encoding="utf-8").write(vs)
+
+          # 5. Update diagnostic overlay in menu_ui.m to report active camera daemon (cameracaptured or mediaserverd)
+          mu = open("menu_ui.m", "r", encoding="utf-8").read()
+          old_diag_head = (
+              '    NSDictionary *combined = VCamCopyRuntimeStatus();\n'
+              '    NSDictionary *daemonStatuses = [combined[@"daemonStatuses"] isKindOfClass:[NSDictionary class]] ? combined[@"daemonStatuses"] : @{};\n'
+              '    NSDictionary *mediaDaemon = [daemonStatuses[@"mediaserverd"] isKindOfClass:[NSDictionary class]] ? daemonStatuses[@"mediaserverd"] : @{};\n'
+              '    BOOL mediaLoaded = [mediaDaemon[@"runtimeVersion"] isEqualToString:VCamRuntimeVersion] && [mediaDaemon[@"daemonLoaded"] boolValue];\n'
+              '    NSDictionary *runtime = mediaDaemon.count ? mediaDaemon : combined;\n\n'
+              '    NSString *processName = [runtime[@"daemonProcess"] isKindOfClass:[NSString class]] ? runtime[@"daemonProcess"] : @"mediaserverd";'
+          )
+          new_diag_head = (
+              '    NSDictionary *combined = VCamCopyRuntimeStatus();\n'
+              '    NSDictionary *daemonStatuses = [combined[@"daemonStatuses"] isKindOfClass:[NSDictionary class]] ? combined[@"daemonStatuses"] : @{};\n'
+              '    NSString *pickedDaemon = [combined[@"daemonProcess"] isKindOfClass:[NSString class]] ? combined[@"daemonProcess"] : @"cameracaptured";\n'
+              '    NSDictionary *mediaDaemon = [daemonStatuses[pickedDaemon] isKindOfClass:[NSDictionary class]] ? daemonStatuses[pickedDaemon] : combined;\n'
+              '    BOOL mediaLoaded = [mediaDaemon[@"runtimeVersion"] isEqualToString:VCamRuntimeVersion] && [mediaDaemon[@"daemonLoaded"] boolValue];\n'
+              '    NSDictionary *runtime = mediaDaemon.count ? mediaDaemon : combined;\n\n'
+              '    NSString *processName = [runtime[@"daemonProcess"] isKindOfClass:[NSString class]] ? runtime[@"daemonProcess"] : pickedDaemon;'
+          )
+          assert mu.count(old_diag_head) == 1, "menu_ui diagnostic head anchor not found"
+          mu = mu.replace(old_diag_head, new_diag_head, 1)
+
+          mu = mu.replace(
+              '@"Camera daemon injection: NO HEARTBEAT from mediaserverd"',
+              '@"Camera daemon injection: NO HEARTBEAT from cameracaptured / mediaserverd"',
+              1,
+          )
+          old_hb = '    NSString *heartbeatLine = heartbeatAge >= 0 ? [NSString stringWithFormat:@"mediaserverd heartbeat: %@ (%lds ago)", mediaLoaded ? @"ALIVE" : @"STALE", (long)heartbeatAge] : @"mediaserverd heartbeat: NOT RECEIVED";'
+          new_hb = '    NSString *heartbeatLine = heartbeatAge >= 0 ? [NSString stringWithFormat:@"%@ heartbeat: %@ (%lds ago)", processName, mediaLoaded ? @"ALIVE" : @"STALE", (long)heartbeatAge] : [NSString stringWithFormat:@"%@ heartbeat: NOT RECEIVED", processName];'
+          assert mu.count(old_hb) == 1, "heartbeatLine anchor not found"
+          mu = mu.replace(old_hb, new_hb, 1)
+
+          mu = mu.replace(
+              '@"Action: enable Tweak Injection in Relaxin and run a Userspace Reboot."',
+              '@"Action: ensure ElleKit tweak injection is enabled in Dopamine and run Userspace Reboot."',
+              1,
+          )
+          open("menu_ui.m", "w", encoding="utf-8").write(mu)
+
+          assert plistlib.load(open("vcam.plist", "rb")) == {"Filter": {"Executables": ["mediaserverd", "cameracaptured"]}}
+          assert plistlib.load(open("vcam_menu.plist", "rb")) == {"Filter": {"Executables": ["SpringBoard"]}}
+          print("VCam RootHide + iOS 18 cameracaptured hardening applied cleanly.")
+          PY
+
+      - name: Setup RootHide Theos & iOS 16.5 SDK (macOS + Xcode)
         shell: bash
         run: |
           set -euo pipefail
-          THEOS_REV="$(git ls-remote https://github.com/roothide/theos.git HEAD | awk 'NR == 1 {print $1}')"
-          SDKS_REV="$(git ls-remote https://github.com/theos/sdks.git HEAD | awk 'NR == 1 {print $1}')"
-          test -n "$THEOS_REV"
-          test -n "$SDKS_REV"
-          echo "THEOS_REV=$THEOS_REV" >> "$GITHUB_ENV"
-          echo "SDKS_REV=$SDKS_REV" >> "$GITHUB_ENV"
-          echo "theos_rev=$THEOS_REV" >> "$GITHUB_OUTPUT"
-          echo "sdks_rev=$SDKS_REV" >> "$GITHUB_OUTPUT"
+          brew install ldid dpkg xz make
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          rm -rf "$HOME/theos"
+          git clone --depth 1 --recursive https://github.com/roothide/theos.git "$HOME/theos"
+          mkdir -p "$HOME/theos/sdks"
+          curl -fL "https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz" -o /tmp/sdk.tar.xz
+          tar -xf /tmp/sdk.tar.xz -C "$HOME/theos/sdks"
+          test -d "$HOME/theos/sdks/iPhoneOS16.5.sdk"
 
-      - name: Cache Theos and iOS SDKs
-        id: theos-cache
-        uses: actions/cache@v4
-        with:
-          path: theos
-          key: ${{ runner.os }}-theos-${{ steps.revisions.outputs.theos_rev }}-sdks-${{ steps.revisions.outputs.sdks_rev }}
-
-      # Install dependencies outside the cache because GitHub-hosted runners are
-      # newly provisioned for each run.
-      - name: Install build dependencies
+      - name: Build RootHide & Rootless DEB packages
         shell: bash
         run: |
           set -euo pipefail
-          brew install dpkg ldid make
-
-      # Set up Theos directly whenever the exact matching cache entry does not exist.
-      - name: Install Theos and iOS SDKs
-        if: steps.theos-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --recursive https://github.com/roothide/theos.git "$THEOS"
-          git -C "$THEOS" checkout "$THEOS_REV"
-          git -C "$THEOS" submodule update --init --recursive
-
-          # The roothide/theos checkout may already contain an sdks directory.
-          # Replace it explicitly before cloning the separately pinned SDK repo.
-          rm -rf "$THEOS/sdks"
-          git clone https://github.com/theos/sdks.git "$THEOS/sdks"
-          git -C "$THEOS/sdks" checkout "$SDKS_REV"
-
-      - name: Verify Theos and SDKs
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f "$THEOS/makefiles/common.mk"
-          test -d "$THEOS/sdks"
-          find "$THEOS/sdks" -maxdepth 1 -type d -name '*.sdk' -print -quit | grep -q .
-
-      - name: Set up GNU Make
-        run: echo "$(brew --prefix)/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
-
-      - name: Build rootless DEB
-        shell: bash
-        run: |
-          set -euo pipefail
-          make clean
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless -j"$(sysctl -n hw.ncpu)"
+          export THEOS="$HOME/theos"
           mkdir -p dist
-          set -- packages/*.deb
-          test -f "$1"
-          cp "$1" dist/vcam-rootless.deb
 
-      - name: Build RootHide DEB
+          # 1. Build Dopamine RootHide package (iphoneos-arm64e)
+          make clean
+          rm -rf packages .theos
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide ARCHS=arm64e -j"$(sysctl -n hw.ncpu)"
+          RH_DEB=$(ls packages/*.deb | head -n 1)
+          test -f "$RH_DEB"
+          cp "$RH_DEB" dist/vcam-roothide.deb
+
+          # 2. Build standard Rootless package (iphoneos-arm64 universal arm64 + arm64e)
+          make clean
+          rm -rf packages .theos
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ARCHS="arm64 arm64e" -j"$(sysctl -n hw.ncpu)"
+          RL_DEB=$(ls packages/*.deb | head -n 1)
+          test -f "$RL_DEB"
+          cp "$RL_DEB" dist/vcam-rootless.deb
+
+      - name: Verify Mach-O arm64e ptrauth ABI, plists & DEB integrity
         shell: bash
         run: |
           set -euo pipefail
-          make clean
-          rm -f packages/*.deb
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide -j"$(sysctl -n hw.ncpu)"
-          set -- packages/*.deb
-          test -f "$1"
-          cp "$1" dist/vcam-roothide.deb
+          python3 - << 'PY'
+          import os, plistlib, shutil, struct, subprocess, sys
+
+          def check_arm64e_slice(path):
+              data = open(path, "rb").read(4096)
+              magic_le = struct.unpack("<I", data[:4])[0]
+              magic_be = struct.unpack(">I", data[:4])[0]
+              slices = []
+              if magic_le == 0xFEEDFACF:
+                  _, cputype, subtype = struct.unpack("<III", data[:12])
+                  slices.append((cputype, subtype))
+              elif magic_be == 0xCAFEBABE:
+                  _, nfat = struct.unpack(">II", data[:8])
+                  for i in range(nfat):
+                      off = 8 + i * 20
+                      cputype, subtype = struct.unpack(">II", data[off:off + 8])
+                      slices.append((cputype, subtype))
+              elif magic_be == 0xCAFEBABF:
+                  _, nfat = struct.unpack(">II", data[:8])
+                  for i in range(nfat):
+                      off = 8 + i * 32
+                      cputype, subtype = struct.unpack(">II", data[off:off + 8])
+                      slices.append((cputype, subtype))
+              else:
+                  sys.exit(f"{path}: unexpected Mach-O magic le=0x{magic_le:08x} be=0x{magic_be:08x}")
+
+              has_arm64e = any(
+                  c == 0x0100000C and (s & 0x80000000) != 0
+                  for c, s in slices
+              )
+              print(f"{path}: slices={[ (hex(c), hex(s)) for c, s in slices ]} arm64e_ptrauth={has_arm64e}")
+              if not has_arm64e:
+                  sys.exit(f"{path}: missing arm64e ptrauth ABI slice!")
+
+          checks = [
+              ("dist/vcam-roothide.deb", "iphoneos-arm64e", "Library/MobileSubstrate/DynamicLibraries"),
+              ("dist/vcam-rootless.deb", "iphoneos-arm64", "var/jb/Library/MobileSubstrate/DynamicLibraries"),
+          ]
+
+          for deb_path, expected_arch, dylib_rel_dir in checks:
+              assert os.path.isfile(deb_path), f"Missing {deb_path}"
+              arch = subprocess.check_output(["dpkg-deb", "-f", deb_path, "Architecture"], text=True).strip()
+              deps = subprocess.check_output(["dpkg-deb", "-f", deb_path, "Depends"], text=True).strip()
+              print(f"{deb_path}: Architecture={arch} | Depends={deps}")
+              if arch != expected_arch:
+                  sys.exit(f"{deb_path}: expected Architecture {expected_arch}, got {arch}")
+
+              extract_dir = "/tmp/verify_" + os.path.basename(deb_path)
+              shutil.rmtree(extract_dir, ignore_errors=True)
+              subprocess.check_call(["dpkg-deb", "-x", deb_path, extract_dir])
+
+              base = os.path.join(extract_dir, dylib_rel_dir)
+              for dylib_name in ("vcam.dylib", "vcam_menu.dylib"):
+                  check_arm64e_slice(os.path.join(base, dylib_name))
+
+              vcam_plist = plistlib.load(open(os.path.join(base, "vcam.plist"), "rb"))
+              menu_plist = plistlib.load(open(os.path.join(base, "vcam_menu.plist"), "rb"))
+              assert vcam_plist == {"Filter": {"Executables": ["mediaserverd", "cameracaptured"]}}, vcam_plist
+              assert menu_plist == {"Filter": {"Executables": ["SpringBoard"]}}, menu_plist
+
+          print("ALL ABI AND PACKAGE CHECKS PASSED")
+          PY
 
       - name: Upload DEB artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: vcam-deb-packages
+          name: vcam-deb-${{ matrix.os }}
           path: dist/*.deb
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 90
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download built DEB artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: vcam-deb-*
+          merge-multiple: false
+          path: dist_in
+
+      - name: Verify and upload to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p release_out
+          RH_SRC=$(find dist_in -name 'vcam-roothide.deb' | sort | head -n 1)
+          RL_SRC=$(find dist_in -name 'vcam-rootless.deb' | sort | head -n 1)
+          test -n "$RH_SRC" && test -f "$RH_SRC"
+          test -n "$RL_SRC" && test -f "$RL_SRC"
+
+          cp "$RH_SRC" release_out/vcam-roothide.deb
+          cp "$RL_SRC" release_out/vcam-rootless.deb
+
+          rm -rf /tmp/pubcheck_rh /tmp/pubcheck_rl
+          dpkg-deb -x release_out/vcam-roothide.deb /tmp/pubcheck_rh
+          dpkg-deb -x release_out/vcam-rootless.deb /tmp/pubcheck_rl
+
+          gh release view latest-build >/dev/null 2>&1 || \
+            gh release create latest-build --title "VCam iOS (RootHide + Rootless)" --notes "Automated macOS arm64e build (${GITHUB_SHA})"
+          gh release upload latest-build release_out/vcam-roothide.deb release_out/vcam-rootless.deb --clobber
