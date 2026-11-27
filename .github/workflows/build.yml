@@ -147,8 +147,483 @@ jobs:
           tx = tx.replace(old_draw, new_draw, 1)
           open("Tweak.x", "w", encoding="utf-8").write(tx)
 
-          # 7. Consume sandbox extension token before open() & record rendered frames in image_utils.m
+          # 7. Replace AVPlayer with in-process AVAssetReader (420f NV12, zero FigPlayer/AVAudioSession XPC)
+          #    + consume sandbox extension token before open() + record rendered frames in image_utils.m
           iu = open("image_utils.m", "r", encoding="utf-8").read()
+
+          old_state = (
+              "static AVPlayer *sVideoPlayer = nil;\n"
+              "static AVPlayerItemVideoOutput *sVideoOutput = nil;\n"
+              "static id sVideoEndObserver = nil;\n"
+              "static CVPixelBufferRef sCurrentVideoBuffer = NULL;"
+          )
+          new_state = (
+              "// Queue-private to sVideoFrameQueue (never accessed from camera callback thread).\n"
+              "static AVURLAsset *sVideoAsset = nil;\n"
+              "static AVAssetTrack *sVideoTrack = nil;\n"
+              "static AVAssetReader *sVideoReader = nil;\n"
+              "static AVAssetReaderTrackOutput *sVideoTrackOutput = nil;\n"
+              "static NSUInteger sActiveReaderGeneration = 0;\n"
+              "static NSUInteger sFramesDecodedInLoop = 0;\n"
+              "// Protected by sLock.\n"
+              "static BOOL sVideoReady = NO;\n"
+              "static double sVideoFrameRate = 30.0;\n"
+              "static NSUInteger sVideoReaderGeneration = 0;\n"
+              "static CVPixelBufferRef sCurrentVideoBuffer = NULL;"
+          )
+          assert iu.count(old_state) == 1, "video state anchor not found in image_utils.m"
+          iu = iu.replace(old_state, new_state, 1)
+
+          old_pump_stop = (
+              "// Pull decoded frames away from BWNodeOutput's real-time camera callback.\n"
+              "// The camera callback only consumes the newest cached pixel buffer; it never\n"
+              "// asks AVPlayer to decode or synchronize a frame itself.\n"
+              "static void VCamStartVideoFramePumpLocked(void) {\n"
+              "    if (sVideoFrameTimer || !sVideoPlayer || !sVideoOutput || !sEnabled) return;\n"
+              "    if ([VCamCopySetting(VCamVideoPausedKey) boolValue]) return;\n"
+              "\n"
+              "    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sVideoFrameQueue);\n"
+              "    if (!timer) return;\n"
+              "    sVideoFrameTimer = timer;\n"
+              "    VCamSetRuntimeStatus(@\"videoFramePump\", @\"starting\");\n"
+              "    dispatch_source_set_timer(timer,\n"
+              "                              dispatch_time(DISPATCH_TIME_NOW, 0),\n"
+              "                              NSEC_PER_SEC / 30,\n"
+              "                              2 * NSEC_PER_MSEC);\n"
+              "    dispatch_source_set_event_handler(timer, ^{\n"
+              "        @autoreleasepool {\n"
+              "        AVPlayer *player = nil;\n"
+              "        AVPlayerItemVideoOutput *output = nil;\n"
+              "        @synchronized (sLock) {\n"
+              "            if (sCurrentMode != VCamModeVideo || !sEnabled || sVideoPlayer == nil || sVideoOutput == nil) return;\n"
+              "            // mediaserverd can keep the player alive after Camera is dismissed.\n"
+              "            // Stop decoding while no camera frames are flowing; it will resume\n"
+              "            // automatically when the camera pipeline starts calling us again.\n"
+              "            if (sLastCameraFrameAt > 0.0 && CACurrentMediaTime() - sLastCameraFrameAt > 2.0) {\n"
+              "                [sVideoPlayer pause];\n"
+              "                sVideoPausedForCameraIdle = YES;\n"
+              "                sHasLoggedFirstVideoFrame = NO;\n"
+              "                VCamStopVideoFramePumpLocked();\n"
+              "                VCamSetRuntimeStatus(@\"videoFramePump\", @\"paused-camera-idle\");\n"
+              "                return;\n"
+              "            }\n"
+              "            player = sVideoPlayer;\n"
+              "            output = sVideoOutput;\n"
+              "        }\n"
+              "\n"
+              "        AVPlayerItem *activeItem = player.currentItem;\n"
+              "        if (player.status == AVPlayerStatusFailed || activeItem.status == AVPlayerItemStatusFailed) {\n"
+              "            NSString *failureDetail = activeItem.error.localizedDescription ?: player.error.localizedDescription ?: @\"AVPlayer reported a playback failure\";\n"
+              "            @synchronized (sLock) {\n"
+              "                if (sVideoPlayer == player) {\n"
+              "                    NSString *failedPath = [sLoadedPath copy];\n"
+              "                    VCamStopVideoPlaybackLocked();\n"
+              "                    sCurrentMode = VCamModeNone;\n"
+              "                    // Keep this path marked as handled so a failing codec does not\n"
+              "                    // trigger an endless reload loop on every camera frame.\n"
+              "                    sLoadedPath = failedPath;\n"
+              "                    VCamSetRuntimeStatus(@\"videoFramePump\", @\"player-failed\");\n"
+              "                    VCamSetRuntimeStatus(@\"videoPlayerError\", failureDetail);\n"
+              "                    VCamSetRuntimeStatus(@\"mediaState\", @\"video-player-failed\");\n"
+              "                    VCamSetRuntimeStatus(@\"mediaDetail\", failureDetail);\n"
+              "                    VCamSetRuntimeStatus(@\"replacementRendered\", @NO);\n"
+              "                }\n"
+              "            }\n"
+              "            return;\n"
+              "        }\n"
+              "\n"
+              "        CMTime itemTime = [output itemTimeForHostTime:CACurrentMediaTime()];\n"
+              "        if (!CMTIME_IS_VALID(itemTime) || !CMTIME_IS_NUMERIC(itemTime)) itemTime = player.currentTime;\n"
+              "        if (![output hasNewPixelBufferForItemTime:itemTime]) return;\n"
+              "\n"
+              "        CVPixelBufferRef nextBuffer = [output copyPixelBufferForItemTime:itemTime itemTimeForDisplay:NULL];\n"
+              "        if (!nextBuffer) return;\n"
+              "\n"
+              "        BOOL accepted = NO;\n"
+              "        @synchronized (sLock) {\n"
+              "            if (sCurrentMode == VCamModeVideo && sEnabled && sVideoPlayer == player && sVideoOutput == output) {\n"
+              "                CVPixelBufferRef previousBuffer = sCurrentVideoBuffer;\n"
+              "                sCurrentVideoBuffer = nextBuffer; // transfer the +1 reference returned by AVPlayerItemVideoOutput\n"
+              "                nextBuffer = NULL;\n"
+              "                if (previousBuffer) CVPixelBufferRelease(previousBuffer);\n"
+              "                accepted = YES;\n"
+              "            }\n"
+              "        }\n"
+              "        if (nextBuffer) CVPixelBufferRelease(nextBuffer);\n"
+              "\n"
+              "        if (accepted) {\n"
+              "            @synchronized (sLock) {\n"
+              "                if (!sHasLoggedFirstVideoFrame && sCurrentVideoBuffer) {\n"
+              "                    sHasLoggedFirstVideoFrame = YES;\n"
+              "                    size_t width = CVPixelBufferGetWidth(sCurrentVideoBuffer);\n"
+              "                    size_t height = CVPixelBufferGetHeight(sCurrentVideoBuffer);\n"
+              "                    VCamSetRuntimeStatus(@\"videoFramePump\", @\"active\");\n"
+              "                    VCamSetRuntimeStatus(@\"videoFrameSize\", [NSString stringWithFormat:@\"%zux%zu\", width, height]);\n"
+              "                }\n"
+              "            }\n"
+              "        }\n"
+              "        }\n"
+              "    });\n"
+              "    dispatch_resume(timer);\n"
+              "}\n"
+              "\n"
+              "static void VCamStopVideoPlaybackLocked(void) {\n"
+              "    VCamStopVideoFramePumpLocked();\n"
+              "    if (sVideoEndObserver) {\n"
+              "        [[NSNotificationCenter defaultCenter] removeObserver:sVideoEndObserver];\n"
+              "        sVideoEndObserver = nil;\n"
+              "    }\n"
+              "    [sVideoPlayer pause];\n"
+              "    [sVideoPlayer replaceCurrentItemWithPlayerItem:nil];\n"
+              "    sVideoPlayer = nil;\n"
+              "    sVideoOutput = nil;\n"
+              "    if (sCurrentVideoBuffer) {\n"
+              "        CVPixelBufferRelease(sCurrentVideoBuffer);\n"
+              "        sCurrentVideoBuffer = NULL;\n"
+              "    }\n"
+              "    sVideoPreferredTransform = CGAffineTransformIdentity;\n"
+              "    sHasLoggedFirstVideoFrame = NO;\n"
+              "    sVideoPlaybackPausedByUser = NO;\n"
+              "    sVideoPausedForCameraIdle = NO;\n"
+              "    VCamSetRuntimeStatus(@\"videoFramePump\", @\"stopped\");\n"
+              "}"
+          )
+          new_pump_stop = r'''
+          static void VCamResetReaderOnVideoQueue(void) {
+              if (sVideoReader) {
+                  [sVideoReader cancelReading];
+                  sVideoReader = nil;
+              }
+              sVideoTrackOutput = nil;
+              sVideoTrack = nil;
+              sVideoAsset = nil;
+              sFramesDecodedInLoop = 0;
+          }
+
+          static BOOL VCamCreateReaderOnVideoQueue(AVURLAsset *asset, AVAssetTrack *track, BOOL reportStage, NSString **errorOut) {
+              if (sVideoReader) {
+                  [sVideoReader cancelReading];
+                  sVideoReader = nil;
+              }
+              sVideoTrackOutput = nil;
+              sFramesDecodedInLoop = 0;
+
+              NSArray<NSNumber *> *pixelFormats = @[
+                  @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+                  @(kCVPixelFormatType_32BGRA)
+              ];
+              NSString *lastError = @"AVAssetReader initialization failed";
+              for (NSNumber *fmt in pixelFormats) {
+                  NSError *readerError = nil;
+                  AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&readerError];
+                  if (!reader) {
+                      lastError = readerError.localizedDescription ?: @"Could not create AVAssetReader";
+                      continue;
+                  }
+                  NSDictionary *settings = @{ (NSString *)kCVPixelBufferPixelFormatTypeKey: fmt };
+                  AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:settings];
+                  output.alwaysCopiesSampleData = NO;
+                  if (!output || ![reader canAddOutput:output]) {
+                      lastError = @"AVAssetReader rejected track output settings";
+                      continue;
+                  }
+                  [reader addOutput:output];
+                  if (reportStage) VCamSetRuntimeStatus(@"mediaState", @"video-start");
+                  if ([reader startReading]) {
+                      sVideoAsset = asset;
+                      sVideoTrack = track;
+                      sVideoReader = reader;
+                      sVideoTrackOutput = output;
+                      return YES;
+                  }
+                  lastError = reader.error.localizedDescription ?: @"AVAssetReader startReading failed";
+              }
+              if (errorOut) *errorOut = lastError;
+              return NO;
+          }
+
+          static CVPixelBufferRef VCamCopyNextFrameOnVideoQueue(BOOL allowLoop, NSString **errorOut) {
+              if (!sVideoReader || !sVideoTrackOutput) return NULL;
+              for (int attempt = 0; attempt < 2; attempt++) {
+                  CMSampleBufferRef sb = [sVideoTrackOutput copyNextSampleBuffer];
+                  if (sb) {
+                      CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sb);
+                      if (pb) CVPixelBufferRetain(pb);
+                      CFRelease(sb);
+                      if (pb) {
+                          sFramesDecodedInLoop++;
+                          return pb;
+                      }
+                      continue;
+                  }
+                  AVAssetReaderStatus status = sVideoReader.status;
+                  if (status == AVAssetReaderStatusCompleted && allowLoop && attempt == 0 && sFramesDecodedInLoop > 0 && sVideoAsset && sVideoTrack) {
+                      NSString *loopErr = nil;
+                      if (!VCamCreateReaderOnVideoQueue(sVideoAsset, sVideoTrack, NO, &loopErr)) {
+                          if (errorOut) *errorOut = loopErr ?: @"Loop restart failed";
+                          return NULL;
+                      }
+                      continue;
+                  }
+                  if (status == AVAssetReaderStatusFailed) {
+                      if (errorOut) *errorOut = sVideoReader.error.localizedDescription ?: @"AVAssetReader failed while decoding";
+                  } else if (status == AVAssetReaderStatusCompleted && sFramesDecodedInLoop == 0) {
+                      if (errorOut) *errorOut = @"Video track produced zero decodable frames";
+                  }
+                  return NULL;
+              }
+              return NULL;
+          }
+
+          // Pull decoded frames away from BWNodeOutput's real-time camera callback
+          // using strictly in-process AVAssetReader (no AVPlayer / FigPlayer XPC).
+          static void VCamStartVideoFramePumpLocked(void) {
+              if (sVideoFrameTimer || !sVideoReady || !sEnabled) return;
+              if ([VCamCopySetting(VCamVideoPausedKey) boolValue]) return;
+
+              dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sVideoFrameQueue);
+              if (!timer) return;
+              sVideoFrameTimer = timer;
+              NSUInteger expectedReaderGen = sVideoReaderGeneration;
+              double fps = (sVideoFrameRate >= 5.0 && sVideoFrameRate <= 60.0) ? sVideoFrameRate : 30.0;
+              uint64_t intervalNs = (uint64_t)((double)NSEC_PER_SEC / fps);
+              VCamSetRuntimeStatus(@"videoFramePump", sHasLoggedFirstVideoFrame ? @"active" : @"starting");
+              dispatch_source_set_timer(timer,
+                                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs),
+                                        intervalNs,
+                                        2 * NSEC_PER_MSEC);
+              dispatch_source_set_event_handler(timer, ^{
+                  @autoreleasepool {
+                      @synchronized (sLock) {
+                          if (sCurrentMode != VCamModeVideo || !sEnabled || !sVideoReady || sVideoReaderGeneration != expectedReaderGen) return;
+                          if (sLastCameraFrameAt > 0.0 && CACurrentMediaTime() - sLastCameraFrameAt > 2.0) {
+                              sVideoPausedForCameraIdle = YES;
+                              sHasLoggedFirstVideoFrame = NO;
+                              VCamStopVideoFramePumpLocked();
+                              VCamSetRuntimeStatus(@"videoFramePump", @"paused-camera-idle");
+                              return;
+                          }
+                      }
+
+                      if (sActiveReaderGeneration != expectedReaderGen || !sVideoReader || !sVideoTrackOutput) return;
+
+                      NSString *decodeError = nil;
+                      CVPixelBufferRef nextBuffer = NULL;
+                      @try {
+                          nextBuffer = VCamCopyNextFrameOnVideoQueue(YES, &decodeError);
+                      } @catch (NSException *ex) {
+                          decodeError = ex.reason ?: @"Exception while reading video frame";
+                      }
+
+                      if (!nextBuffer) {
+                          if (decodeError.length > 0) {
+                              VCamResetReaderOnVideoQueue();
+                              @synchronized (sLock) {
+                                  if (sVideoReaderGeneration == expectedReaderGen) {
+                                      NSString *failedPath = [sLoadedPath copy];
+                                      VCamStopVideoPlaybackLocked();
+                                      sCurrentMode = VCamModeNone;
+                                      sLoadedPath = failedPath;
+                                      VCamSetRuntimeStatus(@"videoFramePump", @"player-failed");
+                                      VCamSetRuntimeStatus(@"videoPlayerError", decodeError);
+                                      VCamSetRuntimeStatus(@"mediaState", @"video-player-failed");
+                                      VCamSetRuntimeStatus(@"mediaDetail", decodeError);
+                                      VCamSetRuntimeStatus(@"replacementRendered", @NO);
+                                  }
+                              }
+                          }
+                          return;
+                      }
+
+                      BOOL accepted = NO;
+                      @synchronized (sLock) {
+                          if (sCurrentMode == VCamModeVideo && sEnabled && sVideoReady && sVideoReaderGeneration == expectedReaderGen) {
+                              CVPixelBufferRef previousBuffer = sCurrentVideoBuffer;
+                              sCurrentVideoBuffer = nextBuffer;
+                              nextBuffer = NULL;
+                              if (previousBuffer) CVPixelBufferRelease(previousBuffer);
+                              accepted = YES;
+                          }
+                      }
+                      if (nextBuffer) CVPixelBufferRelease(nextBuffer);
+
+                      if (accepted) {
+                          @synchronized (sLock) {
+                              if (!sHasLoggedFirstVideoFrame && sCurrentVideoBuffer) {
+                                  sHasLoggedFirstVideoFrame = YES;
+                                  size_t width = CVPixelBufferGetWidth(sCurrentVideoBuffer);
+                                  size_t height = CVPixelBufferGetHeight(sCurrentVideoBuffer);
+                                  VCamSetRuntimeStatus(@"videoFramePump", @"active");
+                                  VCamSetRuntimeStatus(@"videoFrameSize", [NSString stringWithFormat:@"%zux%zu", width, height]);
+                              }
+                          }
+                      }
+                  }
+              });
+              dispatch_resume(timer);
+          }
+
+          static void VCamStopVideoPlaybackLocked(void) {
+              VCamStopVideoFramePumpLocked();
+              sVideoReady = NO;
+              NSUInteger stopGen = ++sVideoReaderGeneration;
+              if (sVideoFrameQueue) {
+                  dispatch_async(sVideoFrameQueue, ^{
+                      if (sActiveReaderGeneration < stopGen) {
+                          VCamResetReaderOnVideoQueue();
+                      }
+                  });
+              }
+              if (sCurrentVideoBuffer) {
+                  CVPixelBufferRelease(sCurrentVideoBuffer);
+                  sCurrentVideoBuffer = NULL;
+              }
+              sVideoPreferredTransform = CGAffineTransformIdentity;
+              sHasLoggedFirstVideoFrame = NO;
+              sVideoPlaybackPausedByUser = NO;
+              sVideoPausedForCameraIdle = NO;
+              VCamSetRuntimeStatus(@"videoFramePump", @"stopped");
+          }
+          '''
+          new_pump_stop = "\n".join(line[10:] if line.startswith("          ") else line for line in new_pump_stop.splitlines()).strip()
+          assert iu.count(old_pump_stop) == 1, "video pump/stop anchor not found in image_utils.m"
+          iu = iu.replace(old_pump_stop, new_pump_stop, 1)
+
+          old_prepare = (
+              "static BOOL VCamPrepareVideo(NSString *path,\n"
+              "                             AVPlayer **playerOut,\n"
+              "                             AVPlayerItemVideoOutput **outputOut,\n"
+              "                             id *observerOut,\n"
+              "                             CGAffineTransform *preferredTransformOut) {\n"
+              "    if (playerOut) *playerOut = nil;\n"
+              "    if (outputOut) *outputOut = nil;\n"
+              "    if (observerOut) *observerOut = nil;\n"
+              "    if (preferredTransformOut) *preferredTransformOut = CGAffineTransformIdentity;\n"
+              "\n"
+              "    NSURL *url = [NSURL fileURLWithPath:path];\n"
+              "    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @NO }];\n"
+              "    NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];\n"
+              "    AVAssetTrack *videoTrack = tracks.firstObject;\n"
+              "    if (!videoTrack) {\n"
+              "        VCamSetRuntimeStatus(@\"mediaState\", @\"video-track-missing\");\n"
+              "        VCamSetRuntimeStatus(@\"mediaDetail\", @\"The selected file contains no readable video track\");\n"
+              "        return NO;\n"
+              "    }\n"
+              "\n"
+              "    NSDictionary *pixelAttributes = @{\n"
+              "        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),\n"
+              "        (NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},\n"
+              "        (NSString *)kCVPixelBufferMetalCompatibilityKey: @YES\n"
+              "    };\n"
+              "    AVPlayerItemVideoOutput *videoOutput = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:pixelAttributes];\n"
+              "    AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];\n"
+              "    [item addOutput:videoOutput];\n"
+              "    // Keep a small decode-ahead window. The camera render callback consumes\n"
+              "    // cached frames from a separate queue, so AVPlayer can use normal stall recovery.\n"
+              "    item.preferredForwardBufferDuration = 0.25;\n"
+              "\n"
+              "    AVPlayer *player = [AVPlayer playerWithPlayerItem:item];\n"
+              "    player.muted = YES;\n"
+              "    player.volume = 0.0;\n"
+              "    player.actionAtItemEnd = AVPlayerActionAtItemEndNone;\n"
+              "    player.automaticallyWaitsToMinimizeStalling = YES;\n"
+              "\n"
+              "    __weak AVPlayer *weakPlayer = player;\n"
+              "    id endObserver = [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemDidPlayToEndTimeNotification\n"
+              "                                                                        object:item\n"
+              "                                                                         queue:nil\n"
+              "                                                                    usingBlock:^(NSNotification *notification) {\n"
+              "        AVPlayer *activePlayer = weakPlayer;\n"
+              "        if (!activePlayer || activePlayer.currentItem != notification.object) return;\n"
+              "        [activePlayer seekToTime:kCMTimeZero\n"
+              "                 toleranceBefore:kCMTimeZero\n"
+              "                  toleranceAfter:kCMTimeZero\n"
+              "               completionHandler:^(BOOL finished) {\n"
+              "            if ((finished || activePlayer.currentItem) && ![VCamCopySetting(VCamVideoPausedKey) boolValue]) {\n"
+              "                [activePlayer play];\n"
+              "            }\n"
+              "        }];\n"
+              "    }];\n"
+              "\n"
+              "    if (playerOut) *playerOut = player;\n"
+              "    if (outputOut) *outputOut = videoOutput;\n"
+              "    if (observerOut) *observerOut = endObserver;\n"
+              "    if (preferredTransformOut) *preferredTransformOut = videoTrack.preferredTransform;\n"
+              "\n"
+              "    VCamSetRuntimeStatus(@\"mediaState\", @\"loaded-video\");\n"
+              "    VCamSetRuntimeStatus(@\"mediaDetail\", @\"Video player ready; imported video is normalized to a camera-friendly 1080p/30 FPS stream when supported\");\n"
+              "    return YES;\n"
+              "}"
+          )
+          new_prepare = r'''
+          static BOOL VCamPrepareVideoOnVideoQueue(NSString *path,
+                                                   NSUInteger readerGen,
+                                                   CGAffineTransform *preferredTransformOut,
+                                                   double *fpsOut,
+                                                   CVPixelBufferRef *firstFrameOut) {
+              if (preferredTransformOut) *preferredTransformOut = CGAffineTransformIdentity;
+              if (fpsOut) *fpsOut = 30.0;
+              if (firstFrameOut) *firstFrameOut = NULL;
+
+              @try {
+                  VCamResetReaderOnVideoQueue();
+                  VCamSetRuntimeStatus(@"mediaState", @"video-asset");
+                  NSURL *url = [NSURL fileURLWithPath:path];
+                  AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey: @NO }];
+
+                  VCamSetRuntimeStatus(@"mediaState", @"video-tracks");
+                  NSArray<AVAssetTrack *> *tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
+                  AVAssetTrack *videoTrack = tracks.firstObject;
+                  if (!videoTrack) {
+                      VCamSetRuntimeStatus(@"mediaState", @"video-track-missing");
+                      VCamSetRuntimeStatus(@"mediaDetail", @"The selected file contains no readable video track");
+                      return NO;
+                  }
+
+                  VCamSetRuntimeStatus(@"mediaState", @"video-reader");
+                  NSString *readerError = nil;
+                  if (!VCamCreateReaderOnVideoQueue(asset, videoTrack, YES, &readerError)) {
+                      VCamSetRuntimeStatus(@"videoPlayerError", readerError ?: @"AVAssetReader failed");
+                      VCamSetRuntimeStatus(@"mediaState", @"video-player-failed");
+                      VCamSetRuntimeStatus(@"mediaDetail", readerError ?: @"AVAssetReader failed");
+                      return NO;
+                  }
+
+                  VCamSetRuntimeStatus(@"mediaState", @"video-first-frame");
+                  NSString *frameError = nil;
+                  CVPixelBufferRef firstFrame = VCamCopyNextFrameOnVideoQueue(NO, &frameError);
+                  if (!firstFrame) {
+                      VCamResetReaderOnVideoQueue();
+                      VCamSetRuntimeStatus(@"videoPlayerError", frameError ?: @"Could not decode first video frame");
+                      VCamSetRuntimeStatus(@"mediaState", @"video-player-failed");
+                      VCamSetRuntimeStatus(@"mediaDetail", frameError ?: @"Could not decode first video frame");
+                      return NO;
+                  }
+
+                  sActiveReaderGeneration = readerGen;
+                  float nominalFps = videoTrack.nominalFrameRate;
+                  double clampedFps = (isfinite(nominalFps) && nominalFps >= 5.0f && nominalFps <= 60.0f) ? (double)nominalFps : 30.0;
+                  if (preferredTransformOut) *preferredTransformOut = videoTrack.preferredTransform;
+                  if (fpsOut) *fpsOut = clampedFps;
+                  if (firstFrameOut) *firstFrameOut = firstFrame;
+                  else CVPixelBufferRelease(firstFrame);
+
+                  VCamSetRuntimeStatus(@"mediaState", @"loaded-video");
+                  VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"In-process AVAssetReader ready (%.1f FPS)", clampedFps]);
+                  return YES;
+              } @catch (NSException *ex) {
+                  VCamResetReaderOnVideoQueue();
+                  VCamSetRuntimeStatus(@"videoPlayerError", ex.reason ?: @"Video decoder exception");
+                  VCamSetRuntimeStatus(@"mediaState", @"video-exception");
+                  VCamSetRuntimeStatus(@"mediaDetail", ex.reason ?: @"Video decoder exception");
+                  return NO;
+              }
+          }
+          '''
+          new_prepare = "\n".join(line[10:] if line.startswith("          ") else line for line in new_prepare.splitlines()).strip()
+          assert iu.count(old_prepare) == 1, "VCamPrepareVideo anchor not found in image_utils.m"
+          iu = iu.replace(old_prepare, new_prepare, 1)
+
           old_open = (
               "    errno = 0;\n"
               "    int descriptor = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);"
@@ -160,6 +635,338 @@ jobs:
           )
           assert iu.count(old_open) == 1, "open() anchor not found in image_utils.m"
           iu = iu.replace(old_open, new_open, 1)
+
+          old_decode_load = (
+              "static BOOL VCamDecodeMedia(NSString *path,\n"
+              "                            UIImage **imageOut,\n"
+              "                            AVPlayer **playerOut,\n"
+              "                            AVPlayerItemVideoOutput **videoOutputOut,\n"
+              "                            id *observerOut,\n"
+              "                            CGAffineTransform *preferredTransformOut) {\n"
+              "    if (imageOut) *imageOut = nil;\n"
+              "    if (playerOut) *playerOut = nil;\n"
+              "    if (videoOutputOut) *videoOutputOut = nil;\n"
+              "    if (observerOut) *observerOut = nil;\n"
+              "    if (preferredTransformOut) *preferredTransformOut = CGAffineTransformIdentity;\n"
+              "\n"
+              "    if (!VCamOpenSelectedMediaForRead(path)) return NO;\n"
+              "\n"
+              "    NSString *extension = path.pathExtension.lowercaseString;\n"
+              "    NSSet *videoExtensions = [NSSet setWithArray:@[@\"mp4\", @\"mov\", @\"m4v\", @\"3gp\", @\"3g2\", @\"avi\", @\"mts\", @\"m2ts\", @\"qt\"]];\n"
+              "    NSString *mediaType = VCamCopySetting(VCamMediaTypeKey);\n"
+              "    if ([mediaType isEqualToString:@\"video\"] || [videoExtensions containsObject:extension]) {\n"
+              "        return VCamPrepareVideo(path, playerOut, videoOutputOut, observerOut, preferredTransformOut);\n"
+              "    }\n"
+              "    return VCamDecodeImage(path, imageOut);\n"
+              "}"
+          )
+          new_decode_load = r'''
+          static BOOL VCamDecodeMediaOnVideoQueue(NSString *path,
+                                                  NSUInteger readerGen,
+                                                  UIImage **imageOut,
+                                                  BOOL *isVideoOut,
+                                                  CGAffineTransform *preferredTransformOut,
+                                                  double *fpsOut,
+                                                  CVPixelBufferRef *firstFrameOut) {
+              if (imageOut) *imageOut = nil;
+              if (isVideoOut) *isVideoOut = NO;
+              if (preferredTransformOut) *preferredTransformOut = CGAffineTransformIdentity;
+              if (fpsOut) *fpsOut = 30.0;
+              if (firstFrameOut) *firstFrameOut = NULL;
+
+              if (!VCamOpenSelectedMediaForRead(path)) return NO;
+
+              NSString *extension = path.pathExtension.lowercaseString;
+              NSSet *videoExtensions = [NSSet setWithArray:@[@"mp4", @"mov", @"m4v", @"3gp", @"3g2", @"avi", @"mts", @"m2ts", @"qt"]];
+              NSString *mediaType = VCamCopySetting(VCamMediaTypeKey);
+              if ([mediaType isEqualToString:@"video"] || [videoExtensions containsObject:extension]) {
+                  if (isVideoOut) *isVideoOut = YES;
+                  return VCamPrepareVideoOnVideoQueue(path, readerGen, preferredTransformOut, fpsOut, firstFrameOut);
+              }
+              return VCamDecodeImage(path, imageOut);
+          }
+          '''
+          new_decode_load = "\n".join(line[10:] if line.startswith("          ") else line for line in new_decode_load.splitlines()).strip()
+          assert iu.count(old_decode_load) == 1, "VCamDecodeMedia anchor not found in image_utils.m"
+          iu = iu.replace(old_decode_load, new_decode_load, 1)
+
+          old_load_body = (
+              "        if (!sEnabled) {\n"
+              "            if (sCurrentMode == VCamModeVideo) {\n"
+              "                [sVideoPlayer pause];\n"
+              "                VCamStopVideoFramePumpLocked();\n"
+              "                VCamSetRuntimeStatus(@\"videoFramePump\", @\"paused-replacement-disabled\");\n"
+              "            }\n"
+              "            VCamSetRuntimeStatus(@\"replacementRendered\", @NO);\n"
+              "            VCamSetRuntimeStatus(@\"mediaState\", @\"disabled\");\n"
+              "            VCamSetRuntimeStatus(@\"mediaDetail\", @\"Replacement is turned off\");\n"
+              "            return;\n"
+              "        }\n"
+              "        if (![pathValue isKindOfClass:[NSString class]] || [(NSString *)pathValue length] == 0) {\n"
+              "            VCamSetRuntimeStatus(@\"replacementRendered\", @NO);\n"
+              "            VCamSetRuntimeStatus(@\"mediaState\", @\"no-selection\");\n"
+              "            VCamSetRuntimeStatus(@\"mediaDetail\", @\"mediaserverd has not received a selected media path from SpringBoard\");\n"
+              "            return;\n"
+              "        }\n"
+              "        newPath = observedPath;\n"
+              "        if ([newPath isEqualToString:sLoadedPath]) {\n"
+              "            if (sCurrentMode == VCamModeVideo && sVideoPlayer) {\n"
+              "                if (videoPaused) {\n"
+              "                    if (!sVideoPlaybackPausedByUser) {\n"
+              "                        sVideoPlaybackPausedByUser = YES;\n"
+              "                        [sVideoPlayer pause];\n"
+              "                        VCamStopVideoFramePumpLocked();\n"
+              "                        VCamSetRuntimeStatus(@\"videoFramePump\", @\"paused-by-user\");\n"
+              "                    }\n"
+              "                } else if (sVideoPlaybackPausedByUser || sVideoPausedForCameraIdle || !sVideoFrameTimer) {\n"
+              "                    sVideoPlaybackPausedByUser = NO;\n"
+              "                    sVideoPausedForCameraIdle = NO;\n"
+              "                    [sVideoPlayer play];\n"
+              "                    VCamStartVideoFramePumpLocked();\n"
+              "                }\n"
+              "            }\n"
+              "            return;\n"
+              "        }\n"
+              "        if (sIsLoading && [newPath isEqualToString:sRequestedPath]) return;\n"
+              "        if (sNextLoadRetryTime > CACurrentMediaTime() && [newPath isEqualToString:sRequestedPath]) return;\n"
+              "\n"
+              "        sLoadGeneration++;\n"
+              "        generation = sLoadGeneration;\n"
+              "        if (sRequestedPath && ![newPath isEqualToString:sRequestedPath]) {\n"
+              "            sLoadFailureCount = 0;\n"
+              "        }\n"
+              "        sRequestedPath = [newPath copy];\n"
+              "        sNextLoadRetryTime = 0.0;\n"
+              "        sIsLoading = YES;\n"
+              "        sCurrentMode = VCamModeNone;\n"
+              "        sReplacementImage = nil;\n"
+              "        VCamStopVideoPlaybackLocked();\n"
+              "        sHasLoggedFirstRender = NO;\n"
+              "        VCamSetRuntimeStatus(@\"replacementRendered\", @NO);\n"
+              "        VCamSetRuntimeStatus(@\"replacementRenderedAt\", nil);\n"
+              "        VCamSetRuntimeStatus(@\"renderError\", nil);\n"
+              "        VCamSetRuntimeStatus(@\"mediaState\", @\"loading\");\n"
+              "        VCamSetRuntimeStatus(@\"mediaDetail\", @\"Opening selected media in the camera service\");\n"
+              "        shouldStartLoad = YES;\n"
+              "    }\n"
+              "\n"
+              "    if (!shouldStartLoad) return;\n"
+              "    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{\n"
+              "        @autoreleasepool {\n"
+              "            UIImage *image = nil;\n"
+              "            AVPlayer *player = nil;\n"
+              "            AVPlayerItemVideoOutput *videoOutput = nil;\n"
+              "            id endObserver = nil;\n"
+              "            CGAffineTransform preferredTransform = CGAffineTransformIdentity;\n"
+              "            BOOL success = VCamDecodeMedia(newPath, &image, &player, &videoOutput, &endObserver, &preferredTransform);\n"
+              "\n"
+              "            @synchronized (sLock) {\n"
+              "                if (generation != sLoadGeneration) {\n"
+              "                    [player pause];\n"
+              "                    if (endObserver) [[NSNotificationCenter defaultCenter] removeObserver:endObserver];\n"
+              "                    return;\n"
+              "                }\n"
+              "                sIsLoading = NO;\n"
+              "                if (!success) {\n"
+              "                    sLoadedPath = nil;\n"
+              "                    sRequestedPath = [newPath copy];\n"
+              "                    sLoadFailureCount++;\n"
+              "                    CFTimeInterval retryDelay = MIN(30.0, 3.0 * (double)sLoadFailureCount);\n"
+              "                    sNextLoadRetryTime = CACurrentMediaTime() + retryDelay;\n"
+              "                    VCamSetRuntimeStatus(@\"mediaRetryCount\", @(sLoadFailureCount));\n"
+              "                    VCamSetRuntimeStatus(@\"mediaRetryAfterSeconds\", @(retryDelay));\n"
+              "                    VCamSetRuntimeStatus(@\"mediaState\", @\"load-failed\");\n"
+              "                    VCamSetRuntimeStatus(@\"replacementRendered\", @NO);\n"
+              "                    sCurrentMode = VCamModeNone;\n"
+              "                    sReplacementImage = nil;\n"
+              "                    VCamStopVideoPlaybackLocked();\n"
+              "                    return;\n"
+              "                }\n"
+              "                sLoadedPath = [newPath copy];\n"
+              "                sRequestedPath = nil;\n"
+              "                sLoadFailureCount = 0;\n"
+              "                sNextLoadRetryTime = 0.0;\n"
+              "                VCamSetRuntimeStatus(@\"mediaRetryCount\", @0);\n"
+              "                if (image) {\n"
+              "                    sReplacementImage = image;\n"
+              "                    sCurrentMode = VCamModeImage;\n"
+              "                    VCamSetRuntimeStatus(@\"mediaDetail\", [NSString stringWithFormat:@\"Photo ready (%zux%zu)\", CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage)]);\n"
+              "                } else {\n"
+              "                    sVideoPlayer = player;\n"
+              "                    sVideoOutput = videoOutput;\n"
+              "                    sVideoEndObserver = endObserver;\n"
+              "                    sVideoPreferredTransform = preferredTransform;\n"
+              "                    sCurrentMode = VCamModeVideo;\n"
+              "                    sReplacementImage = nil;\n"
+              "                    sVideoPlaybackPausedByUser = [VCamCopySetting(VCamVideoPausedKey) boolValue];\n"
+              "                    sVideoPausedForCameraIdle = NO;\n"
+              "                    if (!sEnabled || sVideoPlaybackPausedByUser) {\n"
+              "                        [sVideoPlayer pause];\n"
+              "                        if (sVideoPlaybackPausedByUser) VCamSetRuntimeStatus(@\"videoFramePump\", @\"paused-by-user\");\n"
+              "                    } else {\n"
+              "                        [sVideoPlayer play];\n"
+              "                        VCamStartVideoFramePumpLocked();\n"
+              "                    }\n"
+              "                }\n"
+              "            }\n"
+              "        }\n"
+              "    });"
+          )
+          new_load_body = r'''
+                  if (!sEnabled) {
+                      if (sCurrentMode == VCamModeVideo) {
+                          VCamStopVideoFramePumpLocked();
+                          VCamSetRuntimeStatus(@"videoFramePump", @"paused-replacement-disabled");
+                      }
+                      VCamSetRuntimeStatus(@"replacementRendered", @NO);
+                      VCamSetRuntimeStatus(@"mediaState", @"disabled");
+                      VCamSetRuntimeStatus(@"mediaDetail", @"Replacement is turned off");
+                      return;
+                  }
+                  if (![pathValue isKindOfClass:[NSString class]] || [(NSString *)pathValue length] == 0) {
+                      VCamSetRuntimeStatus(@"replacementRendered", @NO);
+                      VCamSetRuntimeStatus(@"mediaState", @"no-selection");
+                      VCamSetRuntimeStatus(@"mediaDetail", @"Camera daemon has not received a selected media path from SpringBoard");
+                      return;
+                  }
+                  newPath = observedPath;
+                  if ([newPath isEqualToString:sLoadedPath]) {
+                      if (sCurrentMode == VCamModeVideo && sVideoReady) {
+                          if (videoPaused) {
+                              if (!sVideoPlaybackPausedByUser) {
+                                  sVideoPlaybackPausedByUser = YES;
+                                  VCamStopVideoFramePumpLocked();
+                                  VCamSetRuntimeStatus(@"videoFramePump", @"paused-by-user");
+                              }
+                          } else if (sVideoPlaybackPausedByUser || sVideoPausedForCameraIdle || !sVideoFrameTimer) {
+                              sVideoPlaybackPausedByUser = NO;
+                              sVideoPausedForCameraIdle = NO;
+                              VCamStartVideoFramePumpLocked();
+                          }
+                      }
+                      return;
+                  }
+                  if (sIsLoading && [newPath isEqualToString:sRequestedPath]) return;
+                  if (sNextLoadRetryTime > CACurrentMediaTime() && [newPath isEqualToString:sRequestedPath]) return;
+
+                  sLoadGeneration++;
+                  generation = sLoadGeneration;
+                  if (sRequestedPath && ![newPath isEqualToString:sRequestedPath]) {
+                      sLoadFailureCount = 0;
+                  }
+                  sRequestedPath = [newPath copy];
+                  sNextLoadRetryTime = 0.0;
+                  sIsLoading = YES;
+                  sCurrentMode = VCamModeNone;
+                  sReplacementImage = nil;
+                  VCamStopVideoPlaybackLocked();
+                  NSUInteger readerGen = sVideoReaderGeneration;
+                  sHasLoggedFirstRender = NO;
+                  VCamSetRuntimeStatus(@"replacementRendered", @NO);
+                  VCamSetRuntimeStatus(@"replacementRenderedAt", nil);
+                  VCamSetRuntimeStatus(@"renderError", nil);
+                  VCamSetRuntimeStatus(@"mediaState", @"loading");
+                  VCamSetRuntimeStatus(@"mediaDetail", @"Opening selected media in the camera service");
+                  shouldStartLoad = YES;
+
+                  if (!shouldStartLoad) return;
+                  dispatch_async(sVideoFrameQueue, ^{
+                      @autoreleasepool {
+                          @synchronized (sLock) {
+                              if (generation != sLoadGeneration) return;
+                          }
+                          UIImage *image = nil;
+                          BOOL isVideo = NO;
+                          CGAffineTransform preferredTransform = CGAffineTransformIdentity;
+                          double fps = 30.0;
+                          CVPixelBufferRef firstFrame = NULL;
+                          BOOL success = VCamDecodeMediaOnVideoQueue(newPath, readerGen, &image, &isVideo, &preferredTransform, &fps, &firstFrame);
+
+                          @synchronized (sLock) {
+                              if (generation != sLoadGeneration) {
+                                  if (firstFrame) CVPixelBufferRelease(firstFrame);
+                                  if (isVideo) VCamResetReaderOnVideoQueue();
+                                  return;
+                              }
+                              sIsLoading = NO;
+                              if (!success) {
+                                  if (firstFrame) CVPixelBufferRelease(firstFrame);
+                                  sLoadedPath = nil;
+                                  sRequestedPath = [newPath copy];
+                                  sLoadFailureCount++;
+                                  CFTimeInterval retryDelay = MIN(30.0, 3.0 * (double)sLoadFailureCount);
+                                  sNextLoadRetryTime = CACurrentMediaTime() + retryDelay;
+                                  VCamSetRuntimeStatus(@"mediaRetryCount", @(sLoadFailureCount));
+                                  VCamSetRuntimeStatus(@"mediaRetryAfterSeconds", @(retryDelay));
+                                  if (!isVideo) VCamSetRuntimeStatus(@"mediaState", @"load-failed");
+                                  VCamSetRuntimeStatus(@"replacementRendered", @NO);
+                                  sCurrentMode = VCamModeNone;
+                                  sReplacementImage = nil;
+                                  VCamStopVideoPlaybackLocked();
+                                  return;
+                              }
+                              sLoadedPath = [newPath copy];
+                              sRequestedPath = nil;
+                              sLoadFailureCount = 0;
+                              sNextLoadRetryTime = 0.0;
+                              VCamSetRuntimeStatus(@"mediaRetryCount", @0);
+                              if (image) {
+                                  if (firstFrame) CVPixelBufferRelease(firstFrame);
+                                  sReplacementImage = image;
+                                  sCurrentMode = VCamModeImage;
+                                  VCamSetRuntimeStatus(@"mediaDetail", [NSString stringWithFormat:@"Photo ready (%zux%zu)", CGImageGetWidth(image.CGImage), CGImageGetHeight(image.CGImage)]);
+                              } else {
+                                  CVPixelBufferRef prev = sCurrentVideoBuffer;
+                                  sCurrentVideoBuffer = firstFrame;
+                                  if (prev) CVPixelBufferRelease(prev);
+                                  sVideoPreferredTransform = preferredTransform;
+                                  sVideoFrameRate = fps;
+                                  sVideoReady = YES;
+                                  sCurrentMode = VCamModeVideo;
+                                  sReplacementImage = nil;
+                                  sVideoPlaybackPausedByUser = [VCamCopySetting(VCamVideoPausedKey) boolValue];
+                                  sVideoPausedForCameraIdle = NO;
+                                  if (firstFrame) {
+                                      sHasLoggedFirstVideoFrame = YES;
+                                      VCamSetRuntimeStatus(@"videoFramePump", @"active");
+                                      VCamSetRuntimeStatus(@"videoFrameSize", [NSString stringWithFormat:@"%zux%zu", CVPixelBufferGetWidth(firstFrame), CVPixelBufferGetHeight(firstFrame)]);
+                                  }
+                                  if (!sEnabled || sVideoPlaybackPausedByUser) {
+                                      if (sVideoPlaybackPausedByUser) VCamSetRuntimeStatus(@"videoFramePump", @"paused-by-user");
+                                  } else {
+                                      VCamStartVideoFramePumpLocked();
+                                  }
+                              }
+                          }
+                      }
+                  });
+              }
+          '''
+          # Adjust indentation: keep dispatch_async outside @synchronized(sLock) cleanly
+          new_load_lines = []
+          for line in new_load_body.splitlines():
+              if line.startswith("          "):
+                  new_load_lines.append(line[10:])
+              else:
+                  new_load_lines.append(line)
+          new_load_text = "\n".join(new_load_lines).strip("\n")
+          # Close @synchronized(sLock) right before `if (!shouldStartLoad) return;`
+          new_load_text = new_load_text.replace(
+              "        shouldStartLoad = YES;\n\n        if (!shouldStartLoad) return;",
+              "        shouldStartLoad = YES;\n    }\n\n    if (!shouldStartLoad) return;",
+              1,
+          )
+          # Remove the extra trailing `    }` that was closing the block
+          assert new_load_text.endswith("\n    }"), repr(new_load_text[-20:])
+          new_load_text = new_load_text[:-6]
+          # Also move readerGen declaration alongside generation at top of loadReplacementMedia
+          old_gen_decl = "    NSUInteger generation = 0;\n    BOOL shouldStartLoad = NO;"
+          new_gen_decl = "    NSUInteger generation = 0;\n    NSUInteger readerGen = 0;\n    BOOL shouldStartLoad = NO;"
+          assert iu.count(old_gen_decl) == 1, "generation decl anchor not found in image_utils.m"
+          iu = iu.replace(old_gen_decl, new_gen_decl, 1)
+          new_load_text = new_load_text.replace("NSUInteger readerGen = sVideoReaderGeneration;", "readerGen = sVideoReaderGeneration;", 1)
+          assert iu.count(old_load_body) == 1, "loadReplacementMedia body anchor not found in image_utils.m"
+          iu = iu.replace(old_load_body, new_load_text, 1)
 
           old_render = "    [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];"
           new_render = (
@@ -458,6 +1265,12 @@ jobs:
               if ([s isEqualToString:@"image-open-failed"] || [s isEqualToString:@"image-decode-failed"] || [s isEqualToString:@"invalid-file"]) return 7;
               if ([s isEqualToString:@"video-player-failed"] || [s isEqualToString:@"video-track-missing"]) return 8;
               if ([s isEqualToString:@"load-failed"]) return 9;
+              if ([s isEqualToString:@"video-asset"]) return 10;
+              if ([s isEqualToString:@"video-tracks"]) return 11;
+              if ([s isEqualToString:@"video-reader"]) return 12;
+              if ([s isEqualToString:@"video-start"]) return 13;
+              if ([s isEqualToString:@"video-first-frame"]) return 14;
+              if ([s isEqualToString:@"video-exception"]) return 15;
               return 0;
           }
 
@@ -472,6 +1285,12 @@ jobs:
                   case 7: return @"decode-failed";
                   case 8: return @"video-player-failed";
                   case 9: return @"load-failed";
+                  case 10: return @"video-asset";
+                  case 11: return @"video-tracks";
+                  case 12: return @"video-reader";
+                  case 13: return @"video-start";
+                  case 14: return @"video-first-frame";
+                  case 15: return @"video-exception";
                   default: return @"not-checked";
               }
           }
@@ -841,14 +1660,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install ldid dpkg xz make
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          echo "==> Installing build tools (ldid, dpkg, make)"
+          brew install ldid dpkg make
           echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "==> Cloning RootHide Theos"
           rm -rf "$HOME/theos"
           git clone --depth 1 --recursive https://github.com/roothide/theos.git "$HOME/theos"
+          echo "==> Downloading iPhoneOS 16.5 SDK"
           mkdir -p "$HOME/theos/sdks"
           curl -fL "https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz" -o /tmp/sdk.tar.xz
           tar -xf /tmp/sdk.tar.xz -C "$HOME/theos/sdks"
           test -d "$HOME/theos/sdks/iPhoneOS16.5.sdk"
+          echo "==> RootHide Theos & SDK ready"
 
       - name: Build RootHide & Rootless DEB packages
         shell: bash
