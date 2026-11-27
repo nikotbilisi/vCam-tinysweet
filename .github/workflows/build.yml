@@ -27,7 +27,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Harden VCam for iOS 16-18 RootHide (notifyd telemetry + sandbox media auto-negotiation)
+      - name: Harden VCam for iOS 16-18 RootHide (notifyd telemetry + sandbox extension + jbroot/daemon-tmp media)
         run: |
           python3 - << 'PY'
           import os, plistlib, re
@@ -73,9 +73,9 @@ jobs:
                   if [ -d "$d" ]; then JB="$d"; break; fi
               done
           fi
-          for dir in "${JB%/}/var/tmp/VCamMedia" "/var/mobile/Media/VCam" "/var/mobile/Library/Caches/VCamMedia" "/var/tmp/VCamMedia" "/tmp/VCamMedia"; do
+          for dir in "${JB%/}/var/tmp/VCamMedia" "${JB%/}/Library/MobileSubstrate/DynamicLibraries/VCamMedia" "/var/mobile/Media/DCIM/.VCamMedia" "/var/mobile/Media/VCam"; do
               case "$dir" in
-                  /var/tmp/VCamMedia|/tmp/VCamMedia|/var/mobile/*|/var/containers/*|/var/jb/*)
+                  /var/mobile/*|/var/containers/*|/var/jb/*)
                       mkdir -p "$dir" 2>/dev/null || true
                       chmod 0777 "$dir" 2>/dev/null || true
                       chown 501:501 "$dir" 2>/dev/null || true
@@ -91,11 +91,13 @@ jobs:
               f.write(postinst_clean)
           os.chmod("layout/DEBIAN/postinst", 0o755)
 
-          # 5. Export lock-free notifyd frame/render counters in vcam_shared.h
+          # 5. Export lock-free notifyd counters & sandbox extension helpers in vcam_shared.h
           vh = open("vcam_shared.h", "r", encoding="utf-8").read()
           vh_add = (
               "FOUNDATION_EXPORT void VCamRecordSampleBuffer(BOOL isVideo, size_t width, size_t height);\n"
               "FOUNDATION_EXPORT void VCamRecordRenderResult(BOOL succeeded);\n"
+              "FOUNDATION_EXPORT void VCamPublishSandboxTokenForPath(NSString *path);\n"
+              "FOUNDATION_EXPORT void VCamConsumeSandboxTokenIfAvailable(void);\n"
               "FOUNDATION_EXPORT NSString *VCamDiagnosticSummaryFromNotify(void);\n\n"
               "NS_ASSUME_NONNULL_END"
           )
@@ -145,8 +147,20 @@ jobs:
           tx = tx.replace(old_draw, new_draw, 1)
           open("Tweak.x", "w", encoding="utf-8").write(tx)
 
-          # 7. Record successful CIContext render in image_utils.m (every rendered frame)
+          # 7. Consume sandbox extension token before open() & record rendered frames in image_utils.m
           iu = open("image_utils.m", "r", encoding="utf-8").read()
+          old_open = (
+              "    errno = 0;\n"
+              "    int descriptor = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);"
+          )
+          new_open = (
+              "    VCamConsumeSandboxTokenIfAvailable();\n"
+              "    errno = 0;\n"
+              "    int descriptor = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);"
+          )
+          assert iu.count(old_open) == 1, "open() anchor not found in image_utils.m"
+          iu = iu.replace(old_open, new_open, 1)
+
           old_render = "    [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];"
           new_render = (
               "    [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];\n"
@@ -156,7 +170,7 @@ jobs:
           iu = iu.replace(old_render, new_render, 1)
           open("image_utils.m", "w", encoding="utf-8").write(iu)
 
-          # 8. Upgrade vcam_shared.m: 64-bit Darwin notifyd telemetry + jbroot dladdr + sandbox probe auto-negotiation
+          # 8. Upgrade vcam_shared.m: 64-bit notifyd telemetry + fixed jbroot detection + sandbox extension + daemon temp dir
           vs = open("vcam_shared.m", "r", encoding="utf-8").read()
           old_imp = "#import <dispatch/dispatch.h>"
           new_imp = (
@@ -164,6 +178,7 @@ jobs:
               "#import <dlfcn.h>\n"
               "#import <fcntl.h>\n"
               "#import <unistd.h>\n"
+              "#import <stdlib.h>\n"
               "#import <stdatomic.h>"
           )
           assert vs.count(old_imp) == 1, "dispatch import not found in vcam_shared.m"
@@ -209,40 +224,84 @@ jobs:
           assert vs.count(old_ensure_rt) == 1, "VCamEnsureRuntimeStatusDirectory anchor not found"
           vs = vs.replace(old_ensure_rt, new_ensure_rt, 1)
 
-          # Add lock-free 64-bit notifyd telemetry state + sandbox directory probe helpers before VCamCopyRuntimeStatus
           diag_helpers = r'''
-          static NSString *VCamResolveJBRootPath(void) {
+          static NSString * const VCamSandboxTokenKey = @"MediaSandboxToken";
+          static NSString * const VCamDaemonTmpDirKey = @"DaemonTmpDir";
+          static NSString * const VCamDaemonDylibPathKey = @"DaemonDylibPath";
+
+          typedef char *(*vcam_sb_issue_fn)(const char *ext_class, const char *path, uint32_t flags);
+          typedef int64_t (*vcam_sb_consume_fn)(const char *token);
+          typedef int (*vcam_sb_release_fn)(int64_t handle);
+
+          static NSString *VCamCurrentDylibPath(void) {
               Dl_info info;
               if (dladdr((const void *)&VCamMediaDirectory, &info) && info.dli_fname) {
-                  NSString *dylibPath = [NSString stringWithUTF8String:info.dli_fname];
-                  // .../Library/MobileSubstrate/DynamicLibraries/vcam*.dylib -> walk 4 components up to jbroot
-                  NSString *dir = dylibPath.stringByDeletingLastPathComponent;
-                  if ([dir.lastPathComponent isEqualToString:@"DynamicLibraries"]) {
-                      dir = dir.stringByDeletingLastPathComponent; // MobileSubstrate
-                      dir = dir.stringByDeletingLastPathComponent; // Library
-                      dir = dir.stringByDeletingLastPathComponent; // jbroot or /var/jb or /
-                      if (dir.length > 1) return dir;
-                  }
+                  return [NSString stringWithUTF8String:info.dli_fname] ?: @"";
               }
               return @"";
           }
 
-          static NSArray<NSString *> *VCamCandidateMediaDirectories(void) {
+          static NSString *VCamResolveJBRootPath(void) {
+              NSString *dylibPath = VCamCurrentDylibPath();
+              if (dylibPath.length == 0) return @"";
+              // Match Dopamine RootHide .jbroot-* prefix regardless of TweakInject vs DynamicLibraries
+              NSArray<NSString *> *parts = dylibPath.pathComponents;
+              NSString *accum = @"";
+              for (NSString *comp in parts) {
+                  accum = accum.length ? [accum stringByAppendingPathComponent:comp] : comp;
+                  if ([comp hasPrefix:@".jbroot-"]) return accum;
+              }
+              // Match Rootless /var/jb or preboot procursus prefix before /Library/ or /usr/
+              NSRange libRange = [dylibPath rangeOfString:@"/Library/"];
+              if (libRange.location != NSNotFound && libRange.location > 1) {
+                  return [dylibPath substringToIndex:libRange.location];
+              }
+              NSRange usrRange = [dylibPath rangeOfString:@"/usr/"];
+              if (usrRange.location != NSNotFound && usrRange.location > 1) {
+                  return [dylibPath substringToIndex:usrRange.location];
+              }
+              return @"";
+          }
+
+          static NSString *VCamPrepareOwnTempMediaDir(void) {
+              NSString *tmp = NSTemporaryDirectory();
+              if (tmp.length == 0) return @"";
+              NSString *dir = [tmp stringByAppendingPathComponent:@"VCamMedia"];
+              BOOL ok = [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                                  withIntermediateDirectories:YES
+                                                                   attributes:@{ NSFilePosixPermissions: @0777 }
+                                                                        error:nil];
+              if (!ok) return @"";
+              chmod(dir.fileSystemRepresentation, 0777);
+              NSString *probe = [dir stringByAppendingPathComponent:@".vcam_probe"];
+              int fd = open(probe.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+              if (fd >= 0) {
+                  const char *mark = "vcam";
+                  (void)write(fd, mark, 4);
+                  close(fd);
+              }
+              return dir;
+          }
+
+          static NSArray<NSString *> *VCamCandidateMediaDirectories(NSString *daemonTmpOverride) {
               NSString *jb = VCamResolveJBRootPath();
-              NSString *jbMedia = jb.length > 1 ? [jb stringByAppendingPathComponent:@"var/tmp/VCamMedia"] : @"/var/jb/var/tmp/VCamMedia";
+              NSString *jbTmp = jb.length > 1 ? [jb stringByAppendingPathComponent:@"var/tmp/VCamMedia"] : @"/var/jb/var/tmp/VCamMedia";
+              NSString *jbDyn = jb.length > 1 ? [jb stringByAppendingPathComponent:@"Library/MobileSubstrate/DynamicLibraries/VCamMedia"] : @"/var/jb/Library/MobileSubstrate/DynamicLibraries/VCamMedia";
+              NSString *dtmp = daemonTmpOverride.length > 0 ? daemonTmpOverride : @"";
               return @[
-                  jbMedia,
+                  jbTmp,
+                  jbDyn,
+                  @"/var/mobile/Media/DCIM/.VCamMedia",
                   @"/var/mobile/Media/VCam",
-                  @"/var/mobile/Library/Caches/VCamMedia",
-                  @"/var/tmp/VCamMedia",
-                  @"/tmp/VCamMedia"
+                  dtmp
               ];
           }
 
-          static uint8_t VCamProbeReadableDirsMask(void) {
+          static uint8_t VCamProbeReadableDirsMask(NSString *ownTempDir) {
               uint8_t mask = 0;
-              NSArray<NSString *> *dirs = VCamCandidateMediaDirectories();
+              NSArray<NSString *> *dirs = VCamCandidateMediaDirectories(ownTempDir);
               for (NSUInteger i = 0; i < dirs.count && i < 5; i++) {
+                  if (dirs[i].length == 0) continue;
                   NSString *probe = [dirs[i] stringByAppendingPathComponent:@".vcam_probe"];
                   int fd = open(probe.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
                   if (fd >= 0) {
@@ -315,6 +374,58 @@ jobs:
               while (!atomic_compare_exchange_weak_explicit(&gDiag1State, &cur, (cur & ~mask) | (shiftedVal & mask),
                                                             memory_order_release, memory_order_relaxed)) {}
               VCamFlushDiag1(VCamCurrentDaemonName());
+          }
+
+          void VCamPublishSandboxTokenForPath(NSString *path) {
+              if (path.length == 0) {
+                  VCamPublishStringSetting(VCamSandboxTokenKey, @"");
+                  return;
+              }
+              vcam_sb_issue_fn issueFn = (vcam_sb_issue_fn)dlsym(RTLD_DEFAULT, "sandbox_extension_issue_file");
+              if (!issueFn) {
+                  VCamPublishStringSetting(VCamSandboxTokenKey, @"");
+                  return;
+              }
+              char *rawTok = issueFn("com.apple.app-sandbox.read", path.fileSystemRepresentation, 0);
+              if (!rawTok) {
+                  VCamPublishStringSetting(VCamSandboxTokenKey, @"");
+                  return;
+              }
+              NSString *tokStr = [NSString stringWithUTF8String:rawTok];
+              free(rawTok);
+              VCamPublishStringSetting(VCamSandboxTokenKey, tokStr ?: @"");
+          }
+
+          void VCamConsumeSandboxTokenIfAvailable(void) {
+              static NSString *sLastToken = nil;
+              static int64_t sLastHandle = -1;
+              NSString *tokStr = nil;
+              if (!VCamReadPublishedStringSetting(VCamSandboxTokenKey, &tokStr) || tokStr.length == 0) {
+                  VCamUpdateDiag1Bits(3ULL << 34, 0ULL);
+                  return;
+              }
+              VCamUpdateDiag1Bits(1ULL << 35, 1ULL << 35); // bit 7 of dirMask = sbt=Y
+              @synchronized (VCamSandboxTokenKey) {
+                  if (sLastToken && [sLastToken isEqualToString:tokStr] && sLastHandle >= 0) {
+                      VCamUpdateDiag1Bits(1ULL << 34, 1ULL << 34); // bit 6 = sbc=Y
+                      return;
+                  }
+                  vcam_sb_consume_fn consumeFn = (vcam_sb_consume_fn)dlsym(RTLD_DEFAULT, "sandbox_extension_consume");
+                  vcam_sb_release_fn releaseFn = (vcam_sb_release_fn)dlsym(RTLD_DEFAULT, "sandbox_extension_release");
+                  if (!consumeFn) return;
+                  if (sLastHandle >= 0 && releaseFn) {
+                      releaseFn(sLastHandle);
+                      sLastHandle = -1;
+                  }
+                  int64_t h = consumeFn(tokStr.UTF8String);
+                  if (h >= 0) {
+                      sLastHandle = h;
+                      sLastToken = [tokStr copy];
+                      VCamUpdateDiag1Bits(1ULL << 34, 1ULL << 34);
+                  } else {
+                      VCamUpdateDiag1Bits(1ULL << 34, 0ULL);
+                  }
+              }
           }
 
           static uint64_t VCamEncodeHookState(NSString *s) {
@@ -425,13 +536,15 @@ jobs:
           }
 
           static NSString *VCamFormatDirMask(uint8_t mask) {
-              return [NSString stringWithFormat:@"jb=%@ med=%@ cache=%@ vtmp=%@ tmp=%@ (jbr=%@)",
+              return [NSString stringWithFormat:@"jb=%@ dyn=%@ dcim=%@ med=%@ dtmp=%@ jbr=%@ sbc=%@ sbt=%@",
                       (mask & 1u) ? @"Y" : @"N",
                       (mask & 2u) ? @"Y" : @"N",
                       (mask & 4u) ? @"Y" : @"N",
                       (mask & 8u) ? @"Y" : @"N",
                       (mask & 16u) ? @"Y" : @"N",
-                      (mask & 32u) ? @"Y" : @"N"];
+                      (mask & 32u) ? @"Y" : @"N",
+                      (mask & 64u) ? @"Y" : @"N",
+                      (mask & 128u) ? @"Y" : @"N"];
           }
 
           NSString *VCamDiagnosticSummaryFromNotify(void) {
@@ -468,6 +581,14 @@ jobs:
                                   (unsigned long long)errn, VCamDecodeMediaState(mstate),
                                   VCamDecodeVideoPump(pump), VCamFormatDirMask(dmask)]];
               }
+              NSString *dtmp = nil;
+              if (VCamReadPublishedStringSetting(VCamDaemonTmpDirKey, &dtmp) && dtmp.length > 0) {
+                  [out addObject:[NSString stringWithFormat:@"Daemon tmp dir: %@", dtmp]];
+              }
+              NSString *dpath = nil;
+              if (VCamReadPublishedStringSetting(VCamDaemonDylibPathKey, &dpath) && dpath.length > 0) {
+                  [out addObject:[NSString stringWithFormat:@"Daemon dylib: %@", dpath]];
+              }
               [out addObject:[NSString stringWithFormat:@"Active media dir (SpringBoard): %@", VCamMediaDirectory()]];
               return [out componentsJoinedByString:@"\n"];
           }
@@ -477,7 +598,6 @@ jobs:
           assert vs.count(anchor_copy) == 1, "VCamCopyRuntimeStatus anchor not found"
           vs = vs.replace(anchor_copy, diag_helpers + anchor_copy, 1)
 
-          # Hydrate VCamCopyRuntimeStatus directly from notifyd diag1/diag2 so sandboxed /tmp never causes UNKNOWN!
           old_hb_block = (
               '        if (heartbeatCurrent && ![status[@"runtimeVersion"] isEqualToString:VCamRuntimeVersion]) {\n'
               '            status[@"runtimeVersion"] = VCamRuntimeVersion;\n'
@@ -541,7 +661,6 @@ jobs:
           assert vs.count(old_hb_block) == 1, "VCamCopyRuntimeStatus heartbeat block not found"
           vs = vs.replace(old_hb_block, new_hb_block, 1)
 
-          # Mirror VCamSetRuntimeStatus writes into lock-free notifyd diag1 immediately (never fails under sandbox!)
           old_set_rt = (
               "void VCamSetRuntimeStatus(NSString *key, id value) {\n"
               "    if (key.length == 0) return;"
@@ -570,13 +689,16 @@ jobs:
           assert vs.count(old_set_rt) == 1, "VCamSetRuntimeStatus anchor not found"
           vs = vs.replace(old_set_rt, new_set_rt, 1)
 
-          # Probe readable directories inside VCamResetRuntimeStatus and publish initial diag1/diag2 over notifyd
           old_reset_hb = (
               "    VCamPublishHeartbeatForProcess(processName);\n"
               "    static dispatch_source_t heartbeatTimer;"
           )
           new_reset_hb = (
-              "    uint8_t readableMask = VCamProbeReadableDirsMask();\n"
+              "    NSString *ownTmp = VCamPrepareOwnTempMediaDir();\n"
+              "    if (ownTmp.length > 0) VCamPublishStringSetting(VCamDaemonTmpDirKey, ownTmp);\n"
+              "    NSString *selfDylib = VCamCurrentDylibPath();\n"
+              "    if (selfDylib.length > 0) VCamPublishStringSetting(VCamDaemonDylibPathKey, selfDylib);\n"
+              "    uint8_t readableMask = VCamProbeReadableDirsMask(ownTmp);\n"
               "    atomic_store_explicit(&gDiag1State, (1ULL) | (((uint64_t)readableMask) << 28), memory_order_release);\n"
               "    atomic_store_explicit(&gAllSamples, 0, memory_order_relaxed);\n"
               "    atomic_store_explicit(&gVideoSamples, 0, memory_order_relaxed);\n"
@@ -590,7 +712,6 @@ jobs:
           assert vs.count(old_reset_hb) == 1, "VCamResetRuntimeStatus heartbeat anchor not found"
           vs = vs.replace(old_reset_hb, new_reset_hb, 1)
 
-          # Auto-negotiate VCamMediaDirectory() between SpringBoard (writable) and cameracaptured (readable via notifyd mask)
           old_media_dir = (
               "NSString *VCamMediaDirectory(void) {\n"
               "    // Keep replacement files in the same shared temporary area that worked\n"
@@ -602,7 +723,10 @@ jobs:
               "NSString *VCamMediaDirectory(void) {\n"
               "    static NSString *sCachedDir = nil;\n"
               "    static uint8_t sCachedMask = 0xFF;\n"
-              "    NSArray<NSString *> *dirs = VCamCandidateMediaDirectories();\n"
+              "    static NSString *sCachedDaemonTmp = nil;\n"
+              "    NSString *daemonTmp = nil;\n"
+              "    VCamReadPublishedStringSetting(VCamDaemonTmpDirKey, &daemonTmp);\n"
+              "    NSArray<NSString *> *dirs = VCamCandidateMediaDirectories(daemonTmp);\n"
               "    uint8_t daemonMask = 0;\n"
               "    uint64_t now = (uint64_t)time(NULL);\n"
               "    for (NSString *proc in VCamCameraDaemonNames()) {\n"
@@ -613,7 +737,8 @@ jobs:
               "        }\n"
               "    }\n"
               "    @synchronized (VCamPreferenceDomain) {\n"
-              "        if (sCachedDir && sCachedMask == daemonMask) return sCachedDir;\n"
+              "        BOOL sameTmp = (sCachedDaemonTmp == daemonTmp) || (sCachedDaemonTmp && daemonTmp && [sCachedDaemonTmp isEqualToString:daemonTmp]);\n"
+              "        if (sCachedDir && sCachedMask == daemonMask && sameTmp) return sCachedDir;\n"
               "        NSString *chosen = nil;\n"
               "        for (NSUInteger i = 0; i < dirs.count && i < 5; i++) {\n"
               "            if ((daemonMask & (1u << i)) && VCamDirectoryIsWritableByCurrentProcess(dirs[i])) {\n"
@@ -632,6 +757,7 @@ jobs:
               "        if (!chosen) chosen = [NSTemporaryDirectory() stringByAppendingPathComponent:@\"VCamMedia\"];\n"
               "        sCachedDir = chosen;\n"
               "        sCachedMask = daemonMask;\n"
+              "        sCachedDaemonTmp = [daemonTmp copy];\n"
               "        return chosen;\n"
               "    }\n"
               "}"
@@ -640,7 +766,7 @@ jobs:
           vs = vs.replace(old_media_dir, new_media_dir, 1)
           open("vcam_shared.m", "w", encoding="utf-8").write(vs)
 
-          # 9. Update diagnostic overlay in menu_ui.m + surface exact directoryError if media folder fails
+          # 9. Update menu_ui.m: issue sandbox read token BEFORE publishing MediaPath + show notifyd summary
           mu = open("menu_ui.m", "r", encoding="utf-8").read()
           old_diag_head = (
               '    NSDictionary *combined = VCamCopyRuntimeStatus();\n'
@@ -686,6 +812,20 @@ jobs:
               '@"Action: ensure ElleKit tweak injection is enabled in Dopamine and run Userspace Reboot."',
               1,
           )
+          old_finish = (
+              "    VCamSetSetting(VCamMediaTypeKey, mediaType);\n"
+              "    VCamSetSetting(VCamVideoPausedKey, @NO);\n"
+              "    VCamSetSetting(VCamMediaPathKey, path);"
+          )
+          new_finish = (
+              "    VCamSetSetting(VCamMediaTypeKey, mediaType);\n"
+              "    VCamSetSetting(VCamVideoPausedKey, @NO);\n"
+              "    VCamPublishSandboxTokenForPath(path);\n"
+              "    VCamSetSetting(VCamMediaPathKey, path);"
+          )
+          assert mu.count(old_finish) == 1, "finishImportAtPath anchor not found"
+          mu = mu.replace(old_finish, new_finish, 1)
+
           old_dir_err = 'dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"Could not create shared media folder"; });'
           new_dir_err = 'dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = [NSString stringWithFormat:@"Media folder error (%@): %@", directory, directoryError.localizedDescription]; });'
           assert mu.count(old_dir_err) == 1, "directoryError anchor not found"
@@ -694,7 +834,7 @@ jobs:
 
           assert plistlib.load(open("vcam.plist", "rb")) == {"Filter": {"Executables": ["mediaserverd", "cameracaptured"]}}
           assert plistlib.load(open("vcam_menu.plist", "rb")) == {"Filter": {"Executables": ["SpringBoard"]}}
-          print("VCam iOS 18 RootHide telemetry + sandbox media auto-negotiation applied cleanly.")
+          print("VCam iOS 18 RootHide sandbox-extension + jbroot + daemon-tmp patch applied cleanly.")
           PY
 
       - name: Setup RootHide Theos & iOS 16.5 SDK (macOS + Xcode)
