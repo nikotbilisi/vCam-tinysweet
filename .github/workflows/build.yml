@@ -27,10 +27,10 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Harden VCam for iOS 16-18 RootHide & cameracaptured
+      - name: Harden VCam for iOS 16-18 RootHide (notifyd telemetry + sandbox media auto-negotiation)
         run: |
           python3 - << 'PY'
-          import plistlib, re
+          import os, plistlib, re
 
           # 1. Strict daemon-only filters (minimal blast radius: camera daemons + SpringBoard only)
           with open("vcam.plist", "wb") as f:
@@ -61,21 +61,428 @@ jobs:
           assert n_mk == 1, "Failed to update INSTALL_TARGET_PROCESSES in Makefile"
           open("Makefile", "w", encoding="utf-8").write(mk_new)
 
-          # 4. Support both cameracaptured (iOS 17/18 arm64e iPhone) and mediaserverd in vcam_shared.m
+          # 4. Pre-create mutually accessible candidate media dirs via RootHide-aware postinst
+          os.makedirs("layout/DEBIAN", exist_ok=True)
+          postinst_body = """#!/bin/sh
+          JB=""
+          if command -v jbroot >/dev/null 2>&1; then
+              JB="$(jbroot / 2>/dev/null || true)"
+          fi
+          if [ -z "$JB" ]; then
+              for d in /var/containers/Bundle/Application/.jbroot-* /var/jb; do
+                  if [ -d "$d" ]; then JB="$d"; break; fi
+              done
+          fi
+          for dir in "${JB%/}/var/tmp/VCamMedia" "/var/mobile/Media/VCam" "/var/mobile/Library/Caches/VCamMedia" "/var/tmp/VCamMedia" "/tmp/VCamMedia"; do
+              case "$dir" in
+                  /var/tmp/VCamMedia|/tmp/VCamMedia|/var/mobile/*|/var/containers/*|/var/jb/*)
+                      mkdir -p "$dir" 2>/dev/null || true
+                      chmod 0777 "$dir" 2>/dev/null || true
+                      chown 501:501 "$dir" 2>/dev/null || true
+                      printf "vcam" > "$dir/.vcam_probe" 2>/dev/null || true
+                      chmod 0644 "$dir/.vcam_probe" 2>/dev/null || true
+                      ;;
+              esac
+          done
+          exit 0
+          """
+          postinst_clean = "\n".join(line[10:] if line.startswith("          ") else line for line in postinst_body.splitlines()) + "\n"
+          with open("layout/DEBIAN/postinst", "w", encoding="utf-8") as f:
+              f.write(postinst_clean)
+          os.chmod("layout/DEBIAN/postinst", 0o755)
+
+          # 5. Export lock-free notifyd frame/render counters in vcam_shared.h
+          vh = open("vcam_shared.h", "r", encoding="utf-8").read()
+          vh_add = (
+              "FOUNDATION_EXPORT void VCamRecordSampleBuffer(BOOL isVideo, size_t width, size_t height);\n"
+              "FOUNDATION_EXPORT void VCamRecordRenderResult(BOOL succeeded);\n"
+              "FOUNDATION_EXPORT NSString *VCamDiagnosticSummaryFromNotify(void);\n\n"
+              "NS_ASSUME_NONNULL_END"
+          )
+          assert vh.count("NS_ASSUME_NONNULL_END") == 1, "NS_ASSUME_NONNULL_END not found in vcam_shared.h"
+          vh = vh.replace("NS_ASSUME_NONNULL_END", vh_add, 1)
+          open("vcam_shared.h", "w", encoding="utf-8").write(vh)
+
+          # 6. Instrument Tweak.x with zero-I/O sample & render counters
+          tx = open("Tweak.x", "r", encoding="utf-8").read()
+          old_emit = (
+              "    unsigned int mediaType = ((unsigned int (*)(id, SEL))objc_msgSend)(self, sel_registerName(\"mediaType\"));\n"
+              "    if (mediaType != 'vide') {\n"
+              "        %orig(sampleBuffer);\n"
+              "        return;\n"
+              "    }"
+          )
+          new_emit = (
+              "    unsigned int mediaType = ((unsigned int (*)(id, SEL))objc_msgSend)(self, sel_registerName(\"mediaType\"));\n"
+              "    if (mediaType != 'vide') {\n"
+              "        VCamRecordSampleBuffer(NO, 0, 0);\n"
+              "        %orig(sampleBuffer);\n"
+              "        return;\n"
+              "    }"
+          )
+          assert tx.count(old_emit) == 1, "emitSampleBuffer mediaType anchor not found in Tweak.x"
+          tx = tx.replace(old_emit, new_emit, 1)
+
+          old_draw = (
+              "        @try {\n"
+              "            drawReplacementOntoBuffer(imageBuffer);\n"
+              "        } @catch (NSException *exception) {\n"
+              "            VCamSetRuntimeStatus(@\"renderError\", exception.reason ?: @\"Unknown render exception\");\n"
+              "            NSLog(@\"[VCam] Failed to render replacement media: %@\", exception);\n"
+              "        }"
+          )
+          new_draw = (
+              "        VCamRecordSampleBuffer(YES, CVPixelBufferGetWidth(imageBuffer), CVPixelBufferGetHeight(imageBuffer));\n"
+              "        @try {\n"
+              "            drawReplacementOntoBuffer(imageBuffer);\n"
+              "        } @catch (NSException *exception) {\n"
+              "            VCamRecordRenderResult(NO);\n"
+              "            VCamSetRuntimeStatus(@\"renderError\", exception.reason ?: @\"Unknown render exception\");\n"
+              "            NSLog(@\"[VCam] Failed to render replacement media: %@\", exception);\n"
+              "        }"
+          )
+          assert tx.count(old_draw) == 1, "drawReplacementOntoBuffer anchor not found in Tweak.x"
+          tx = tx.replace(old_draw, new_draw, 1)
+          open("Tweak.x", "w", encoding="utf-8").write(tx)
+
+          # 7. Record successful CIContext render in image_utils.m (every rendered frame)
+          iu = open("image_utils.m", "r", encoding="utf-8").read()
+          old_render = "    [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];"
+          new_render = (
+              "    [renderContext render:finalImage toCVPixelBuffer:targetBuffer bounds:targetRect colorSpace:renderColorSpace];\n"
+              "    VCamRecordRenderResult(YES);"
+          )
+          assert iu.count(old_render) == 1, "renderContext render anchor not found in image_utils.m"
+          iu = iu.replace(old_render, new_render, 1)
+          open("image_utils.m", "w", encoding="utf-8").write(iu)
+
+          # 8. Upgrade vcam_shared.m: 64-bit Darwin notifyd telemetry + jbroot dladdr + sandbox probe auto-negotiation
           vs = open("vcam_shared.m", "r", encoding="utf-8").read()
+          old_imp = "#import <dispatch/dispatch.h>"
+          new_imp = (
+              "#import <dispatch/dispatch.h>\n"
+              "#import <dlfcn.h>\n"
+              "#import <fcntl.h>\n"
+              "#import <unistd.h>\n"
+              "#import <stdatomic.h>"
+          )
+          assert vs.count(old_imp) == 1, "dispatch import not found in vcam_shared.m"
+          vs = vs.replace(old_imp, new_imp, 1)
+
           old_daemons = "static NSArray<NSString *> *VCamCameraDaemonNames(void) {\n    return @[@\"mediaserverd\"];\n}"
           new_daemons = "static NSArray<NSString *> *VCamCameraDaemonNames(void) {\n    return @[@\"cameracaptured\", @\"mediaserverd\"];\n}"
           assert vs.count(old_daemons) == 1, "VCamCameraDaemonNames anchor not found"
           vs = vs.replace(old_daemons, new_daemons, 1)
 
-          old_pick = (
+          # Add lock-free 64-bit notifyd telemetry state + sandbox directory probe helpers before VCamCopyRuntimeStatus
+          diag_helpers = r'''
+          static NSString *VCamResolveJBRootPath(void) {
+              Dl_info info;
+              if (dladdr((const void *)&VCamMediaDirectory, &info) && info.dli_fname) {
+                  NSString *dylibPath = [NSString stringWithUTF8String:info.dli_fname];
+                  // .../Library/MobileSubstrate/DynamicLibraries/vcam*.dylib -> walk 4 components up to jbroot
+                  NSString *dir = dylibPath.stringByDeletingLastPathComponent;
+                  if ([dir.lastPathComponent isEqualToString:@"DynamicLibraries"]) {
+                      dir = dir.stringByDeletingLastPathComponent; // MobileSubstrate
+                      dir = dir.stringByDeletingLastPathComponent; // Library
+                      dir = dir.stringByDeletingLastPathComponent; // jbroot or /var/jb or /
+                      if (dir.length > 1) return dir;
+                  }
+              }
+              return @"";
+          }
+
+          static NSArray<NSString *> *VCamCandidateMediaDirectories(void) {
+              NSString *jb = VCamResolveJBRootPath();
+              NSString *jbMedia = jb.length > 1 ? [jb stringByAppendingPathComponent:@"var/tmp/VCamMedia"] : @"/var/jb/var/tmp/VCamMedia";
+              return @[
+                  jbMedia,
+                  @"/var/mobile/Media/VCam",
+                  @"/var/mobile/Library/Caches/VCamMedia",
+                  @"/var/tmp/VCamMedia",
+                  @"/tmp/VCamMedia"
+              ];
+          }
+
+          static uint8_t VCamProbeReadableDirsMask(void) {
+              uint8_t mask = 0;
+              NSArray<NSString *> *dirs = VCamCandidateMediaDirectories();
+              for (NSUInteger i = 0; i < dirs.count && i < 5; i++) {
+                  NSString *probe = [dirs[i] stringByAppendingPathComponent:@".vcam_probe"];
+                  int fd = open(probe.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+                  if (fd >= 0) {
+                      char buf[4];
+                      ssize_t n = read(fd, buf, sizeof(buf));
+                      close(fd);
+                      if (n > 0) mask |= (uint8_t)(1u << i);
+                  }
+              }
+              if (VCamResolveJBRootPath().length > 1) mask |= (uint8_t)(1u << 5);
+              return mask;
+          }
+
+          static BOOL VCamDirectoryIsWritableByCurrentProcess(NSString *dir) {
+              if (dir.length == 0) return NO;
+              [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                        withIntermediateDirectories:YES
+                                                         attributes:@{ NSFilePosixPermissions: @0777 }
+                                                              error:nil];
+              NSString *testPath = [dir stringByAppendingPathComponent:@".vcam_wtest"];
+              int fd = open(testPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+              if (fd < 0) return NO;
+              const char *mark = "ok";
+              ssize_t w = write(fd, mark, 2);
+              close(fd);
+              unlink(testPath.fileSystemRepresentation);
+              return w == 2;
+          }
+
+          static NSString *VCamDiag1Name(NSString *processName) {
+              return [NSString stringWithFormat:@"com.tinysweet.vcamios.diag1.%@", processName];
+          }
+
+          static NSString *VCamDiag2Name(NSString *processName) {
+              return [NSString stringWithFormat:@"com.tinysweet.vcamios.diag2.%@", processName];
+          }
+
+          static _Atomic uint64_t gDiag1State = 0;
+          static _Atomic uint32_t gAllSamples = 0;
+          static _Atomic uint32_t gVideoSamples = 0;
+          static _Atomic uint32_t gRenderOK = 0;
+          static _Atomic uint32_t gRenderErr = 0;
+          static _Atomic uint32_t gLastW = 0;
+          static _Atomic uint32_t gLastH = 0;
+          static _Atomic uint32_t gDiag2PublishTick = 0;
+
+          static void VCamFlushDiag1(NSString *processName) {
+              int tok = VCamNotifyTokenForName(VCamDiag1Name(processName));
+              if (tok == NOTIFY_TOKEN_INVALID) return;
+              uint64_t v = atomic_load_explicit(&gDiag1State, memory_order_acquire);
+              uint64_t w = atomic_load_explicit(&gLastW, memory_order_relaxed) & 0x3FFFULL;
+              uint64_t h = atomic_load_explicit(&gLastH, memory_order_relaxed) & 0x3FFFULL;
+              v = (v & 0x0000000FFFFFFFFFULL) | (w << 36) | (h << 50);
+              notify_set_state(tok, v);
+          }
+
+          static void VCamFlushDiag2(NSString *processName) {
+              int tok = VCamNotifyTokenForName(VCamDiag2Name(processName));
+              if (tok == NOTIFY_TOKEN_INVALID) return;
+              uint64_t a = MIN(0xFFFFFu, atomic_load_explicit(&gAllSamples, memory_order_relaxed));
+              uint64_t v = MIN(0xFFFFFu, atomic_load_explicit(&gVideoSamples, memory_order_relaxed));
+              uint64_t r = MIN(0xFFFFFu, atomic_load_explicit(&gRenderOK, memory_order_relaxed));
+              uint64_t e = MIN(0xFu, atomic_load_explicit(&gRenderErr, memory_order_relaxed));
+              uint64_t packed = a | (v << 20) | (r << 40) | (e << 60);
+              notify_set_state(tok, packed);
+          }
+
+          static void VCamUpdateDiag1Bits(uint64_t mask, uint64_t shiftedVal) {
+              uint64_t cur = atomic_load_explicit(&gDiag1State, memory_order_relaxed);
+              while (!atomic_compare_exchange_weak_explicit(&gDiag1State, &cur, (cur & ~mask) | (shiftedVal & mask),
+                                                            memory_order_release, memory_order_relaxed)) {}
+              VCamFlushDiag1(VCamCurrentDaemonName());
+          }
+
+          static uint64_t VCamEncodeHookState(NSString *s) {
+              if ([s isEqualToString:@"searching"]) return 1;
+              if ([s isEqualToString:@"installed"]) return 2;
+              if ([s isEqualToString:@"class-not-found"]) return 3;
+              if ([s isEqualToString:@"selector-not-found"]) return 4;
+              if ([s isEqualToString:@"failed"]) return 5;
+              return 0;
+          }
+
+          static NSString *VCamDecodeHookState(uint64_t c) {
+              switch (c) {
+                  case 1: return @"searching";
+                  case 2: return @"installed";
+                  case 3: return @"class-not-found";
+                  case 4: return @"selector-not-found";
+                  case 5: return @"failed";
+                  default: return @"unknown";
+              }
+          }
+
+          static uint64_t VCamEncodeMediaState(NSString *s) {
+              if ([s isEqualToString:@"disabled"]) return 1;
+              if ([s isEqualToString:@"no-selection"]) return 2;
+              if ([s isEqualToString:@"loading"]) return 3;
+              if ([s isEqualToString:@"loaded-image"]) return 4;
+              if ([s isEqualToString:@"loaded-video"]) return 5;
+              if ([s isEqualToString:@"file-not-readable"]) return 6;
+              if ([s isEqualToString:@"image-open-failed"] || [s isEqualToString:@"image-decode-failed"] || [s isEqualToString:@"invalid-file"]) return 7;
+              if ([s isEqualToString:@"video-player-failed"] || [s isEqualToString:@"video-track-missing"]) return 8;
+              if ([s isEqualToString:@"load-failed"]) return 9;
+              return 0;
+          }
+
+          static NSString *VCamDecodeMediaState(uint64_t c) {
+              switch (c) {
+                  case 1: return @"disabled";
+                  case 2: return @"no-selection";
+                  case 3: return @"loading";
+                  case 4: return @"loaded-image";
+                  case 5: return @"loaded-video";
+                  case 6: return @"file-not-readable";
+                  case 7: return @"decode-failed";
+                  case 8: return @"video-player-failed";
+                  case 9: return @"load-failed";
+                  default: return @"not-checked";
+              }
+          }
+
+          static uint64_t VCamEncodeVideoPump(NSString *s) {
+              if ([s isEqualToString:@"starting"]) return 1;
+              if ([s isEqualToString:@"active"]) return 2;
+              if ([s isEqualToString:@"paused-camera-idle"]) return 3;
+              if ([s isEqualToString:@"paused-by-user"]) return 4;
+              if ([s isEqualToString:@"paused-replacement-disabled"]) return 5;
+              if ([s isEqualToString:@"player-failed"]) return 6;
+              return 0;
+          }
+
+          static NSString *VCamDecodeVideoPump(uint64_t c) {
+              switch (c) {
+                  case 1: return @"starting";
+                  case 2: return @"active";
+                  case 3: return @"paused-camera-idle";
+                  case 4: return @"paused-by-user";
+                  case 5: return @"paused-replacement-disabled";
+                  case 6: return @"player-failed";
+                  default: return @"stopped";
+              }
+          }
+
+          void VCamRecordSampleBuffer(BOOL isVideo, size_t width, size_t height) {
+              uint32_t a = atomic_fetch_add_explicit(&gAllSamples, 1, memory_order_relaxed) + 1;
+              if (isVideo) {
+                  uint32_t v = atomic_fetch_add_explicit(&gVideoSamples, 1, memory_order_relaxed) + 1;
+                  if (width > 0 && height > 0) {
+                      atomic_store_explicit(&gLastW, (uint32_t)MIN(width, (size_t)16383), memory_order_relaxed);
+                      atomic_store_explicit(&gLastH, (uint32_t)MIN(height, (size_t)16383), memory_order_relaxed);
+                  }
+                  if (v == 1 || (v & 31u) == 0) {
+                      NSString *proc = VCamCurrentDaemonName();
+                      VCamFlushDiag1(proc);
+                      VCamFlushDiag2(proc);
+                  }
+              } else if (a == 1 || (a & 63u) == 0) {
+                  VCamFlushDiag2(VCamCurrentDaemonName());
+              }
+          }
+
+          void VCamRecordRenderResult(BOOL succeeded) {
+              if (succeeded) {
+                  uint32_t r = atomic_fetch_add_explicit(&gRenderOK, 1, memory_order_relaxed) + 1;
+                  uint32_t t = atomic_fetch_add_explicit(&gDiag2PublishTick, 1, memory_order_relaxed) + 1;
+                  if (r == 1 || (t & 31u) == 0) VCamFlushDiag2(VCamCurrentDaemonName());
+              } else {
+                  atomic_fetch_add_explicit(&gRenderErr, 1, memory_order_relaxed);
+                  VCamFlushDiag2(VCamCurrentDaemonName());
+              }
+          }
+
+          static uint64_t VCamReadNotifyU64(NSString *name) {
+              int tok = VCamNotifyTokenForName(name);
+              if (tok == NOTIFY_TOKEN_INVALID) return 0;
+              uint64_t val = 0;
+              if (notify_get_state(tok, &val) != NOTIFY_STATUS_OK) return 0;
+              return val;
+          }
+
+          static NSString *VCamFormatDirMask(uint8_t mask) {
+              return [NSString stringWithFormat:@"jb=%@ med=%@ cache=%@ vtmp=%@ tmp=%@ (jbr=%@)",
+                      (mask & 1u) ? @"Y" : @"N",
+                      (mask & 2u) ? @"Y" : @"N",
+                      (mask & 4u) ? @"Y" : @"N",
+                      (mask & 8u) ? @"Y" : @"N",
+                      (mask & 16u) ? @"Y" : @"N",
+                      (mask & 32u) ? @"Y" : @"N"];
+          }
+
+          NSString *VCamDiagnosticSummaryFromNotify(void) {
+              NSMutableArray<NSString *> *out = [NSMutableArray array];
+              uint64_t now = (uint64_t)time(NULL);
+              for (NSString *proc in VCamCameraDaemonNames()) {
+                  uint64_t hb = VCamReadHeartbeatForProcess(proc);
+                  BOOL alive = hb > 0 && now >= hb && (now - hb) <= 8;
+                  uint64_t d1 = VCamReadNotifyU64(VCamDiag1Name(proc));
+                  uint64_t d2 = VCamReadNotifyU64(VCamDiag2Name(proc));
+                  if (!alive && d1 == 0 && d2 == 0) continue;
+                  uint64_t hookCode = d1 & 0xFULL;
+                  uint64_t attempts = (d1 >> 4) & 0x3FULL;
+                  BOOL en = ((d1 >> 10) & 1ULL) != 0;
+                  BOOL sel = ((d1 >> 11) & 1ULL) != 0;
+                  BOOL rd = ((d1 >> 12) & 1ULL) != 0;
+                  uint64_t errn = (d1 >> 13) & 0xFFULL;
+                  uint64_t mstate = (d1 >> 21) & 0xFULL;
+                  uint64_t pump = (d1 >> 25) & 0x7ULL;
+                  uint8_t dmask = (uint8_t)((d1 >> 28) & 0xFFULL);
+                  uint64_t fw = (d1 >> 36) & 0x3FFFULL;
+                  uint64_t fh = (d1 >> 50) & 0x3FFFULL;
+                  uint64_t allS = d2 & 0xFFFFFULL;
+                  uint64_t vidS = (d2 >> 20) & 0xFFFFFULL;
+                  uint64_t renS = (d2 >> 40) & 0xFFFFFULL;
+                  uint64_t renE = (d2 >> 60) & 0xFULL;
+                  [out addObject:[NSString stringWithFormat:@"[notifyd:%@] alive=%@ hook=%@(try=%llu) samples=%llu/%llu (%llux%llu) render=%llu(err=%llu) en=%@ sel=%@ file=%@(errno=%llu) media=%@ pump=%@ dirs:{%@}",
+                                  proc, alive ? @"Y" : @"N", VCamDecodeHookState(hookCode),
+                                  (unsigned long long)attempts,
+                                  (unsigned long long)vidS, (unsigned long long)allS,
+                                  (unsigned long long)fw, (unsigned long long)fh,
+                                  (unsigned long long)renS, (unsigned long long)renE,
+                                  en ? @"ON" : @"OFF", sel ? @"Y" : @"N", rd ? @"OK" : @"FAIL",
+                                  (unsigned long long)errn, VCamDecodeMediaState(mstate),
+                                  VCamDecodeVideoPump(pump), VCamFormatDirMask(dmask)]];
+              }
+              [out addObject:[NSString stringWithFormat:@"Active media dir (SpringBoard): %@", VCamMediaDirectory()]];
+              return [out componentsJoinedByString:@"\n"];
+          }
+          '''
+          diag_helpers = "\n".join(line[10:] if line.startswith("          ") else line for line in diag_helpers.splitlines()) + "\n\n"
+          anchor_copy = "NSDictionary *VCamCopyRuntimeStatus(void) {"
+          assert vs.count(anchor_copy) == 1, "VCamCopyRuntimeStatus anchor not found"
+          vs = vs.replace(anchor_copy, diag_helpers + anchor_copy, 1)
+
+          # Hydrate VCamCopyRuntimeStatus directly from notifyd diag1/diag2 so sandboxed /tmp never causes UNKNOWN!
+          old_hb_block = (
+              '        if (heartbeatCurrent && ![status[@"runtimeVersion"] isEqualToString:VCamRuntimeVersion]) {\n'
+              '            status[@"runtimeVersion"] = VCamRuntimeVersion;\n'
+              '            status[@"daemonPID"] = @0; // heartbeat proves the injected runtime is alive; PID may be sandbox-hidden.\n'
+              '        }\n'
+              '        daemonStatuses[processName] = [status copy];\n\n'
               '        NSDate *loadedAt = [status[@"daemonLoadedAt"] isKindOfClass:[NSDate class]] ? status[@"daemonLoadedAt"] : nil;\n'
               '        if (!newestStatus || (loadedAt && (!newestDate || [loadedAt compare:newestDate] == NSOrderedDescending))) {\n'
               '            newestStatus = status;\n'
               '            newestDate = loadedAt;\n'
               '        }'
           )
-          new_pick = (
+          new_hb_block = (
+              '        uint64_t d1 = VCamReadNotifyU64(VCamDiag1Name(processName));\n'
+              '        uint64_t d2 = VCamReadNotifyU64(VCamDiag2Name(processName));\n'
+              '        if (heartbeatCurrent) {\n'
+              '            status[@"runtimeVersion"] = VCamRuntimeVersion;\n'
+              '            if (!status[@"daemonPID"]) status[@"daemonPID"] = @0;\n'
+              '        }\n'
+              '        if (d1 != 0 || d2 != 0) {\n'
+              '            uint64_t hookCode = d1 & 0xFULL;\n'
+              '            uint64_t vidS = (d2 >> 20) & 0xFFFFFULL;\n'
+              '            uint64_t renS = (d2 >> 40) & 0xFFFFFULL;\n'
+              '            uint64_t fw = (d1 >> 36) & 0x3FFFULL;\n'
+              '            uint64_t fh = (d1 >> 50) & 0x3FFFULL;\n'
+              '            uint64_t errn = (d1 >> 13) & 0xFFULL;\n'
+              '            if (hookCode != 0) status[@"hookState"] = VCamDecodeHookState(hookCode);\n'
+              '            status[@"cameraFramesSeen"] = @(vidS > 0);\n'
+              '            if (fw > 0 && fh > 0) status[@"cameraFrameSize"] = [NSString stringWithFormat:@"%llux%llu", (unsigned long long)fw, (unsigned long long)fh];\n'
+              '            status[@"replacementEnabled"] = @(((d1 >> 10) & 1ULL) != 0);\n'
+              '            status[@"mediaSelectionReceived"] = @(((d1 >> 11) & 1ULL) != 0);\n'
+              '            BOOL fileOk = ((d1 >> 12) & 1ULL) != 0;\n'
+              '            if (fileOk || errn > 0) status[@"mediaFileAccess"] = fileOk ? @"readable" : [NSString stringWithFormat:@"failed(errno=%llu)", (unsigned long long)errn];\n'
+              '            uint64_t mcode = (d1 >> 21) & 0xFULL;\n'
+              '            if (mcode != 0) status[@"mediaState"] = VCamDecodeMediaState(mcode);\n'
+              '            status[@"videoFramePump"] = VCamDecodeVideoPump((d1 >> 25) & 0x7ULL);\n'
+              '            status[@"replacementRendered"] = @(renS > 0);\n'
+              '            if (renS > 0 && fw > 0 && fh > 0) status[@"renderedFrameSize"] = [NSString stringWithFormat:@"%llux%llu (%llu frames)", (unsigned long long)fw, (unsigned long long)fh, (unsigned long long)renS];\n'
+              '        }\n'
+              '        daemonStatuses[processName] = [status copy];\n\n'
               '        BOOL curAlive = [status[@"daemonLoaded"] boolValue];\n'
               '        BOOL curFrames = [status[@"cameraFramesSeen"] boolValue];\n'
               '        BOOL bestAlive = [newestStatus[@"daemonLoaded"] boolValue];\n'
@@ -96,11 +503,94 @@ jobs:
               '            newestDate = loadedAt;\n'
               '        }'
           )
-          assert vs.count(old_pick) == 1, "VCamCopyRuntimeStatus pick anchor not found"
-          vs = vs.replace(old_pick, new_pick, 1)
+          assert vs.count(old_hb_block) == 1, "VCamCopyRuntimeStatus heartbeat block not found"
+          vs = vs.replace(old_hb_block, new_hb_block, 1)
+
+          # Mirror VCamSetRuntimeStatus writes into lock-free notifyd diag1 immediately (never fails under sandbox!)
+          old_set_rt = (
+              "void VCamSetRuntimeStatus(NSString *key, id value) {\n"
+              "    if (key.length == 0) return;"
+          )
+          new_set_rt = (
+              "void VCamSetRuntimeStatus(NSString *key, id value) {\n"
+              "    if (key.length == 0) return;\n"
+              "    if ([key isEqualToString:@\"hookState\"] && [value isKindOfClass:NSString.class]) {\n"
+              "        VCamUpdateDiag1Bits(0xFULL, VCamEncodeHookState(value));\n"
+              "    } else if ([key isEqualToString:@\"hookAttempts\"] && [value respondsToSelector:@selector(unsignedLongLongValue)]) {\n"
+              "        VCamUpdateDiag1Bits(0x3FULL << 4, (MIN(63ULL, [value unsignedLongLongValue]) << 4));\n"
+              "    } else if ([key isEqualToString:@\"replacementEnabled\"] && [value respondsToSelector:@selector(boolValue)]) {\n"
+              "        VCamUpdateDiag1Bits(1ULL << 10, ([value boolValue] ? 1ULL : 0ULL) << 10);\n"
+              "    } else if ([key isEqualToString:@\"mediaSelectionReceived\"] && [value respondsToSelector:@selector(boolValue)]) {\n"
+              "        VCamUpdateDiag1Bits(1ULL << 11, ([value boolValue] ? 1ULL : 0ULL) << 11);\n"
+              "    } else if ([key isEqualToString:@\"mediaFileAccess\"] && [value isKindOfClass:NSString.class]) {\n"
+              "        VCamUpdateDiag1Bits(1ULL << 12, ([value isEqualToString:@\"readable\"] ? 1ULL : 0ULL) << 12);\n"
+              "    } else if ([key isEqualToString:@\"mediaFileOpenErrno\"] && [value respondsToSelector:@selector(unsignedLongLongValue)]) {\n"
+              "        VCamUpdateDiag1Bits(0xFFULL << 13, (MIN(255ULL, [value unsignedLongLongValue]) << 13));\n"
+              "    } else if ([key isEqualToString:@\"mediaState\"] && [value isKindOfClass:NSString.class]) {\n"
+              "        VCamUpdateDiag1Bits(0xFULL << 21, (VCamEncodeMediaState(value) << 21));\n"
+              "    } else if ([key isEqualToString:@\"videoFramePump\"] && [value isKindOfClass:NSString.class]) {\n"
+              "        VCamUpdateDiag1Bits(0x7ULL << 25, (VCamEncodeVideoPump(value) << 25));\n"
+              "    }"
+          )
+          assert vs.count(old_set_rt) == 1, "VCamSetRuntimeStatus anchor not found"
+          vs = vs.replace(old_set_rt, new_set_rt, 1)
+
+          # Probe readable directories inside VCamResetRuntimeStatus and publish initial diag1/diag2 over notifyd
+          old_reset_hb = "    VCamPublishHeartbeatForProcess(processName);"
+          new_reset_hb = (
+              "    uint8_t readableMask = VCamProbeReadableDirsMask();\n"
+              "    atomic_store_explicit(&gDiag1State, (1ULL) | (((uint64_t)readableMask) << 28), memory_order_release);\n"
+              "    atomic_store_explicit(&gAllSamples, 0, memory_order_relaxed);\n"
+              "    atomic_store_explicit(&gVideoSamples, 0, memory_order_relaxed);\n"
+              "    atomic_store_explicit(&gRenderOK, 0, memory_order_relaxed);\n"
+              "    atomic_store_explicit(&gRenderErr, 0, memory_order_relaxed);\n"
+              "    VCamFlushDiag1(processName);\n"
+              "    VCamFlushDiag2(processName);\n"
+              "    VCamPublishHeartbeatForProcess(processName);"
+          )
+          assert vs.count(old_reset_hb) == 1, "VCamResetRuntimeStatus heartbeat anchor not found"
+          vs = vs.replace(old_reset_hb, new_reset_hb, 1)
+
+          # Auto-negotiate VCamMediaDirectory() between SpringBoard (writable) and cameracaptured (readable via notifyd mask)
+          old_media_dir = (
+              "NSString *VCamMediaDirectory(void) {\n"
+              "    // Keep replacement files in the same shared temporary area that worked\n"
+              "    // with the original mediaserverd implementation (/tmp/test.png).\n"
+              "    return @\"/tmp/VCamMedia\";\n"
+              "}"
+          )
+          new_media_dir = (
+              "NSString *VCamMediaDirectory(void) {\n"
+              "    NSArray<NSString *> *dirs = VCamCandidateMediaDirectories();\n"
+              "    uint8_t daemonMask = 0;\n"
+              "    uint64_t now = (uint64_t)time(NULL);\n"
+              "    for (NSString *proc in VCamCameraDaemonNames()) {\n"
+              "        uint64_t hb = VCamReadHeartbeatForProcess(proc);\n"
+              "        if (hb > 0 && now >= hb && (now - hb) <= 8) {\n"
+              "            uint64_t d1 = VCamReadNotifyU64(VCamDiag1Name(proc));\n"
+              "            daemonMask |= (uint8_t)((d1 >> 28) & 0x1FULL);\n"
+              "        }\n"
+              "    }\n"
+              "    // First pass: prefer a directory proven readable by the live camera daemon AND writable here.\n"
+              "    for (NSUInteger i = 0; i < dirs.count && i < 5; i++) {\n"
+              "        if ((daemonMask & (1u << i)) && VCamDirectoryIsWritableByCurrentProcess(dirs[i])) {\n"
+              "            return dirs[i];\n"
+              "        }\n"
+              "    }\n"
+              "    // Second pass: any writable candidate directory.\n"
+              "    for (NSUInteger i = 0; i < dirs.count; i++) {\n"
+              "        if (VCamDirectoryIsWritableByCurrentProcess(dirs[i])) {\n"
+              "            return dirs[i];\n"
+              "        }\n"
+              "    }\n"
+              "    return [NSTemporaryDirectory() stringByAppendingPathComponent:@\"VCamMedia\"];\n"
+              "}"
+          )
+          assert vs.count(old_media_dir) == 1, "VCamMediaDirectory anchor not found"
+          vs = vs.replace(old_media_dir, new_media_dir, 1)
           open("vcam_shared.m", "w", encoding="utf-8").write(vs)
 
-          # 5. Update diagnostic overlay in menu_ui.m to report active camera daemon (cameracaptured or mediaserverd)
+          # 9. Update diagnostic overlay in menu_ui.m + surface exact directoryError if media folder fails
           mu = open("menu_ui.m", "r", encoding="utf-8").read()
           old_diag_head = (
               '    NSDictionary *combined = VCamCopyRuntimeStatus();\n'
@@ -132,16 +622,29 @@ jobs:
           assert mu.count(old_hb) == 1, "heartbeatLine anchor not found"
           mu = mu.replace(old_hb, new_hb, 1)
 
+          old_ret = '    return [lines componentsJoinedByString:@"\\n"];'
+          new_ret = (
+              '    NSString *notifySummary = VCamDiagnosticSummaryFromNotify();\n'
+              '    if (notifySummary.length) [lines addObject:notifySummary];\n'
+              '    return [lines componentsJoinedByString:@"\\n"];'
+          )
+          assert mu.count(old_ret) == 1, "diagnosticText return anchor not found"
+          mu = mu.replace(old_ret, new_ret, 1)
+
           mu = mu.replace(
               '@"Action: enable Tweak Injection in Relaxin and run a Userspace Reboot."',
               '@"Action: ensure ElleKit tweak injection is enabled in Dopamine and run Userspace Reboot."',
               1,
           )
+          old_dir_err = 'dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = @"Could not create shared media folder"; });'
+          new_dir_err = 'dispatch_async(dispatch_get_main_queue(), ^{ self->_statusLabel.text = [NSString stringWithFormat:@"Media folder error (%@): %@", directory, directoryError.localizedDescription]; });'
+          assert mu.count(old_dir_err) == 1, "directoryError anchor not found"
+          mu = mu.replace(old_dir_err, new_dir_err, 1)
           open("menu_ui.m", "w", encoding="utf-8").write(mu)
 
           assert plistlib.load(open("vcam.plist", "rb")) == {"Filter": {"Executables": ["mediaserverd", "cameracaptured"]}}
           assert plistlib.load(open("vcam_menu.plist", "rb")) == {"Filter": {"Executables": ["SpringBoard"]}}
-          print("VCam RootHide + iOS 18 cameracaptured hardening applied cleanly.")
+          print("VCam iOS 18 RootHide telemetry + sandbox media auto-negotiation applied cleanly.")
           PY
 
       - name: Setup RootHide Theos & iOS 16.5 SDK (macOS + Xcode)
@@ -180,7 +683,7 @@ jobs:
           test -f "$RL_DEB"
           cp "$RL_DEB" dist/vcam-rootless.deb
 
-      - name: Verify Mach-O arm64e ptrauth ABI, plists & DEB integrity
+      - name: Verify Mach-O arm64e ptrauth ABI, plists, postinst & DEB integrity
         shell: bash
         run: |
           set -euo pipefail
@@ -227,9 +730,12 @@ jobs:
               assert os.path.isfile(deb_path), f"Missing {deb_path}"
               arch = subprocess.check_output(["dpkg-deb", "-f", deb_path, "Architecture"], text=True).strip()
               deps = subprocess.check_output(["dpkg-deb", "-f", deb_path, "Depends"], text=True).strip()
+              postinst = subprocess.check_output(["dpkg-deb", "-I", deb_path, "postinst"], text=True)
               print(f"{deb_path}: Architecture={arch} | Depends={deps}")
               if arch != expected_arch:
                   sys.exit(f"{deb_path}: expected Architecture {expected_arch}, got {arch}")
+              if ".vcam_probe" not in postinst:
+                  sys.exit(f"{deb_path}: postinst probe setup missing!")
 
               extract_dir = "/tmp/verify_" + os.path.basename(deb_path)
               shutil.rmtree(extract_dir, ignore_errors=True)
