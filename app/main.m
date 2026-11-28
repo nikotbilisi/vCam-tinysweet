@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <notify.h>
 #import <sys/stat.h>
@@ -51,7 +52,7 @@ static NSString *vcam_media_state_label(uint8_t state) {
     }
 }
 
-@interface VCamMainViewController : UIViewController <UIDocumentPickerDelegate>
+@interface VCamMainViewController : UIViewController <UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic, assign) int ctrlTok;
 @property (nonatomic, assign) int hbTok;
 @property (nonatomic, assign) int capD1Tok;
@@ -208,16 +209,18 @@ static NSString *vcam_media_state_label(uint8_t state) {
     self.mediaLabel.numberOfLines = 0;
     [stack addArrangedSubview:self.mediaLabel];
 
-    [stack addArrangedSubview:[self buildModernButtonWithTitle:@"Select Photo or Video" filled:YES action:@selector(pickMediaTapped)]];
+    [stack addArrangedSubview:[self buildModernButtonWithTitle:@"Select from Photos (Gallery)" filled:YES action:@selector(pickFromPhotosTapped)]];
 
     UIStackView *btnRow = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self buildModernButtonWithTitle:@"From Files" filled:NO action:@selector(pickFromFilesTapped)],
         [self buildModernButtonWithTitle:@"Clear Media" filled:NO action:@selector(clearMediaTapped)],
-        [self buildModernButtonWithTitle:@"Copy Diagnostics" filled:NO action:@selector(copyDiagnosticsTapped)],
     ]];
     btnRow.axis = UILayoutConstraintAxisHorizontal;
     btnRow.distribution = UIStackViewDistributionFillEqually;
     btnRow.spacing = 10.0;
     [stack addArrangedSubview:btnRow];
+
+    [stack addArrangedSubview:[self buildModernButtonWithTitle:@"Copy Diagnostics" filled:NO action:@selector(copyDiagnosticsTapped)]];
 
     self.diagLabel = [[UILabel alloc] init];
     self.diagLabel.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightRegular];
@@ -277,12 +280,122 @@ static NSString *vcam_media_state_label(uint8_t state) {
     [self refreshStatus];
 }
 
-- (void)pickMediaTapped {
+- (void)pickFromPhotosTapped {
+    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+    config.selectionLimit = 1;
+    config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
+    config.filter = [PHPickerFilter anyFilterMatchingSubfilters:@[
+        PHPickerFilter.imagesFilter,
+        PHPickerFilter.videosFilter
+    ]];
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)pickFromFilesTapped {
     NSArray<UTType *> *types = @[UTTypeImage, UTTypeMovie];
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
     [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (BOOL)importMediaFromURL:(NSURL *)sourceURL fallbackExt:(NSString *)fallbackExt error:(NSError **)outErr {
+    if (!sourceURL) return NO;
+
+    BOOL scoped = [sourceURL startAccessingSecurityScopedResource];
+    NSError *err = nil;
+    NSString *runDir = vcam_app_run_dir();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL ok = [fm createDirectoryAtPath:runDir
+            withIntermediateDirectories:YES
+                             attributes:@{NSFilePosixPermissions: @0755}
+                                  error:&err];
+    if (ok) {
+        chmod(runDir.fileSystemRepresentation, 0755);
+        NSString *ext = sourceURL.pathExtension.lowercaseString;
+        if (ext.length == 0) ext = fallbackExt.length ? fallbackExt : @"mp4";
+        NSString *fileName = [NSString stringWithFormat:@"selected.%@", ext];
+        NSString *destPath = [runDir stringByAppendingPathComponent:fileName];
+
+        /* Remove any previous selected.* file so stale media does not accumulate */
+        for (NSString *entry in ([fm contentsOfDirectoryAtPath:runDir error:nil] ?: @[])) {
+            if ([entry hasPrefix:@"selected."]) {
+                [fm removeItemAtPath:[runDir stringByAppendingPathComponent:entry] error:nil];
+            }
+        }
+
+        ok = [fm copyItemAtURL:sourceURL
+                         toURL:[NSURL fileURLWithPath:destPath]
+                         error:&err];
+        if (ok) {
+            chmod(destPath.fileSystemRepresentation, 0644);
+            NSString *cfgPath = [runDir stringByAppendingPathComponent:@"active.plist"];
+            /* Store only relative filename so selection survives RootHide .jbroot-* re-randomization */
+            NSDictionary *cfg = @{@"mediaFile": fileName};
+            ok = [cfg writeToFile:cfgPath atomically:YES];
+            if (ok) {
+                chmod(cfgPath.fileSystemRepresentation, 0644);
+            }
+        }
+    }
+    if (scoped) [sourceURL stopAccessingSecurityScopedResource];
+    if (outErr) *outErr = err;
+    return ok;
+}
+
+- (void)finishMediaImportSuccess:(BOOL)ok error:(NSError *)err {
+    if (ok) {
+        self.enableSwitch.on = YES;
+        self.pauseSwitch.on = NO;
+        [self pushControlFlags];
+        [self postReloadDoubleTap];
+    } else {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Import Failed"
+                                                                       message:err.localizedDescription ?: @"Could not copy selected file."
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }
+    [self refreshStatus];
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    PHPickerResult *result = results.firstObject;
+    if (!result) return;
+
+    NSItemProvider *provider = result.itemProvider;
+    NSString *typeId = nil;
+    NSString *fallbackExt = @"jpg";
+    if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
+        typeId = UTTypeMovie.identifier;
+        fallbackExt = @"mov";
+    } else if ([provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
+        typeId = UTTypeImage.identifier;
+        fallbackExt = @"jpg";
+    } else {
+        typeId = provider.registeredTypeIdentifiers.firstObject;
+    }
+    if (!typeId) return;
+
+    self.mediaLabel.text = @"Importing media from Photos...";
+    __weak typeof(self) weakSelf = self;
+    [provider loadFileRepresentationForTypeIdentifier:typeId completionHandler:^(NSURL *url, NSError *loadErr) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+
+        NSError *importErr = loadErr;
+        BOOL ok = NO;
+        if (url && !loadErr) {
+            /* Must copy synchronously before completionHandler returns and iOS deletes temp url */
+            ok = [strongSelf importMediaFromURL:url fallbackExt:fallbackExt error:&importErr];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [strongSelf finishMediaImportSuccess:ok error:importErr];
+        });
+    }];
 }
 
 - (void)clearMediaTapped {
@@ -307,47 +420,9 @@ static NSString *vcam_media_state_label(uint8_t state) {
     NSURL *sourceURL = urls.firstObject;
     if (!sourceURL) return;
 
-    BOOL scoped = [sourceURL startAccessingSecurityScopedResource];
     NSError *err = nil;
-    NSString *runDir = vcam_app_run_dir();
-    BOOL ok = [[NSFileManager defaultManager] createDirectoryAtPath:runDir
-                                        withIntermediateDirectories:YES
-                                                         attributes:@{NSFilePosixPermissions: @0755}
-                                                              error:&err];
-    if (ok) {
-        chmod(runDir.fileSystemRepresentation, 0755);
-        NSString *ext = sourceURL.pathExtension.lowercaseString.length ? sourceURL.pathExtension.lowercaseString : @"mp4";
-        NSString *fileName = [NSString stringWithFormat:@"selected.%@", ext];
-        NSString *destPath = [runDir stringByAppendingPathComponent:fileName];
-        [[NSFileManager defaultManager] removeItemAtPath:destPath error:nil];
-        ok = [[NSFileManager defaultManager] copyItemAtURL:sourceURL
-                                                     toURL:[NSURL fileURLWithPath:destPath]
-                                                     error:&err];
-        if (ok) {
-            chmod(destPath.fileSystemRepresentation, 0644);
-            NSString *cfgPath = [runDir stringByAppendingPathComponent:@"active.plist"];
-            /* Store only relative filename so selection survives RootHide .jbroot-* re-randomization */
-            NSDictionary *cfg = @{@"mediaFile": fileName};
-            ok = [cfg writeToFile:cfgPath atomically:YES];
-            if (ok) {
-                chmod(cfgPath.fileSystemRepresentation, 0644);
-                self.enableSwitch.on = YES;
-                self.pauseSwitch.on = NO;
-                [self pushControlFlags];
-                [self postReloadDoubleTap];
-            }
-        }
-    }
-    if (scoped) [sourceURL stopAccessingSecurityScopedResource];
-
-    if (!ok) {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Import Failed"
-                                                                       message:err.localizedDescription ?: @"Could not copy selected file."
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
-    }
-    [self refreshStatus];
+    BOOL ok = [self importMediaFromURL:sourceURL fallbackExt:@"mp4" error:&err];
+    [self finishMediaImportSuccess:ok error:err];
 }
 
 - (void)refreshStatus {

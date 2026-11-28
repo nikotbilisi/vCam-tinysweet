@@ -24,6 +24,8 @@
     <true/>
     <key>MinimumOSVersion</key>
     <string>16.0</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Select photos and videos for virtual camera playback.</string>
     <key>UIDeviceFamily</key>
     <array>
         <integer>1</integer>
