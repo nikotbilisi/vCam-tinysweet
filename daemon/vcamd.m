@@ -4,6 +4,7 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <dlfcn.h>
 #import <fcntl.h>
 #import <notify.h>
 #import <signal.h>
@@ -14,6 +15,19 @@
 #import <unistd.h>
 
 #include "vcam_abi.h"
+
+/* Retained for daemon lifetime so startup @autoreleasepool can drain before dispatch_main() */
+static dispatch_source_t gTermSrc   = nil;
+static dispatch_source_t gPumpTimer = nil;
+
+static void vcamd_raise_jetsam_limit_mb(uint32_t limitMB) {
+    typedef int (*vcam_memstatus_fn)(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
+    const uint32_t kMemorystatusCmdSetJetsamTaskLimit = 6u;
+    vcam_memstatus_fn fn = (vcam_memstatus_fn)dlsym(RTLD_DEFAULT, "memorystatus_control");
+    if (fn) {
+        (void)fn(kMemorystatusCmdSetJetsamTaskLimit, getpid(), limitMB, NULL, 0);
+    }
+}
 
 static double vcamd_host_seconds(void) {
     return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()));
@@ -178,11 +192,18 @@ int main(void) {
         signal(SIGTERM, SIG_IGN);
         signal(SIGINT, SIG_IGN);
 
+        /* Raise default 6 MB LaunchDaemon Jetsam cap to 128 MB for 1080p AVAssetReader + CoreImage */
+        vcamd_raise_jetsam_limit_mb(128u);
+
         NSString *runDir = vcamd_run_directory();
         vcam_shm_arena_t *arena = vcamd_open_shm_arena(runDir);
         if (!arena) return 1;
 
-        CIContext *ciCtx = [CIContext contextWithOptions:@{kCIContextUseSoftwareRenderer: @NO}];
+        /* Strictly CPU software renderer: headless iOS daemons crash in CI::GLContext/EAGL with GPU @NO */
+        CIContext *ciCtx = [CIContext contextWithOptions:@{
+            kCIContextUseSoftwareRenderer: @YES,
+            kCIContextCacheIntermediates: @NO
+        }];
         int ctrlTok = NOTIFY_TOKEN_INVALID;
         int reloadTok = NOTIFY_TOKEN_INVALID;
         int hbTok = NOTIFY_TOKEN_INVALID;
@@ -302,20 +323,20 @@ int main(void) {
 
         reloadMedia();
 
-        dispatch_source_t termSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
-        dispatch_source_set_event_handler(termSrc, ^{
+        gTermSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+        dispatch_source_set_event_handler(gTermSrc, ^{
             if (stagedSample) { CFRelease(stagedSample); stagedSample = NULL; }
             if (videoReader) { [videoReader cancelReading]; videoReader = nil; }
             atomic_store_explicit(&arena->writer_heartbeat_ms, 0, memory_order_release);
             munmap(arena, sizeof(vcam_shm_arena_t));
             _exit(0);
         });
-        dispatch_resume(termSrc);
+        dispatch_resume(gTermSrc);
 
         /* 60 Hz monotonic PTS-paced pump with automatic camera-idle power gating */
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, 1 * NSEC_PER_MSEC);
-        dispatch_source_set_event_handler(timer, ^{
+        gPumpTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(gPumpTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, 1 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(gPumpTimer, ^{
             @autoreleasepool {
                 uint64_t nowMs = vcamd_monotonic_ms();
                 double nowHost = vcamd_host_seconds();
@@ -406,8 +427,8 @@ int main(void) {
                 }
             }
         });
-        dispatch_resume(timer);
-        [[NSRunLoop currentRunLoop] run];
+        dispatch_resume(gPumpTimer);
     }
+    dispatch_main();
     return 0;
 }

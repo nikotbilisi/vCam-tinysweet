@@ -106,6 +106,19 @@ jobs:
           for k in required_ent_keys:
               assert daemon_ent.get(k) is True, f"daemon/entitlements.plist missing {k}"
               assert app_ent.get(k) is True, f"app/entitlements.plist missing {k}"
+          assert daemon_ent.get("com.apple.private.memorystatus") is True, (
+              "daemon/entitlements.plist missing com.apple.private.memorystatus (6 MB Jetsam cap)"
+          )
+
+          # Permanent regression guard: headless daemon must never use EAGL/GPU CIContext (@NO)
+          vcamd_src = open("daemon/vcamd.m", "r", encoding="utf-8").read()
+          assert "kCIContextUseSoftwareRenderer: @YES" in vcamd_src, (
+              "daemon/vcamd.m must use software CoreImage renderer (GPU/EAGL crashes headless daemons)"
+          )
+          assert "kCIContextUseSoftwareRenderer: @NO" not in vcamd_src, (
+              "Refusing GPU/EAGL CIContext in headless LaunchDaemon vcamd"
+          )
+          assert "dispatch_main();" in vcamd_src, "daemon/vcamd.m must drive GCD sources with dispatch_main()"
 
           assert app_info.get("CFBundleIdentifier") == "com.tinysweet.vcamapp"
           assert "CFBundleURLTypes" not in app_info, "Refusing unnecessary CFBundleURLTypes in VCam.app"
@@ -375,7 +388,9 @@ jobs:
               "com.apple.private.security.storage.AppBundles",
               "com.apple.private.security.storage.AppDataContainers",
           )
-          check_embedded_entitlements(vcamd_bin, vcamd_fat, required_slices, req_ent_keys)
+          check_embedded_entitlements(
+              vcamd_bin, vcamd_fat, required_slices, req_ent_keys + ("com.apple.private.memorystatus",)
+          )
           check_embedded_entitlements(vcam_app_bin, app_fat, required_slices, req_ent_keys)
 
           # 2. Enforce thin-hook isolation & zero SpringBoard injection
