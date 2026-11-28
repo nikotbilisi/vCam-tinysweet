@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+
+if command -v jbroot >/dev/null 2>&1 || [ -d /rootfs ]; then
+    PREFIX=""
+else
+    PREFIX="/var/jb"
+fi
+
+RUN_DIR="${PREFIX}/var/run/vcamd"
+mkdir -p "$RUN_DIR"
+chown 501:501 "$RUN_DIR" 2>/dev/null || true
+chmod 0755 "$RUN_DIR"
+
+PLIST="${PREFIX}/Library/LaunchDaemons/com.tinysweet.vcamd.plist"
+if [ -f "$PLIST" ]; then
+    chown 0:0 "$PLIST"
+    chmod 0644 "$PLIST"
+    launchctl bootout system/com.tinysweet.vcamd 2>/dev/null || true
+    launchctl bootstrap system "$PLIST" 2>/dev/null || true
+fi
+
+APP_DIR="${PREFIX}/Applications/VCam.app"
+if [ -d "$APP_DIR" ] && command -v uicache >/dev/null 2>&1; then
+    uicache -p "$APP_DIR" 2>/dev/null || true
+fi
+
+exit 0

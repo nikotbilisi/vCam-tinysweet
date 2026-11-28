@@ -1,4 +1,7 @@
 .theos/
 packages/
+dist/
+tests/test_vcam_abi
+*.deb
+*.sha256
 .DS_Store
-*.py

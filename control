@@ -1,11 +1,9 @@
 Package: com.tinysweet.vcamios
-Name: VCam iOS
-Version: 0.1.34
+Name: VCam iOS (Refactored)
+Version: 2.0.0
 Architecture: iphoneos-arm64
-Description: Virtual camera replacement with a floating media control menu.
-Maintainer: tinysweet
-Author: tinysweet
+Description: Isolated out-of-process virtual camera for iOS 16-18 (Dopamine RootHide & Rootless)
+Maintainer: TinySweet
+Author: TinySweet
 Section: Tweaks
-Depends: mobilesubstrate (>= 0.9.5000)
-Conflicts: com.yourcompany.vcam
-Replaces: com.yourcompany.vcam
+Depends: firmware (>= 16.0), ellekit | mobilesubstrate
