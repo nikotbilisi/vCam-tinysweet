@@ -220,6 +220,176 @@ static inline uint16_t vcam_u8_to_p010(uint8_t v) {
     return (uint16_t)((((uint16_t)v << 8) | (uint16_t)v) & 0xFFC0u);
 }
 
+static inline uint8_t vcam_clamp_u8(int v) {
+    return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+}
+
+/* Headless-safe pure C11 BGRA -> full-range NV12 ('420f') publisher (zero GPU/CoreImage) */
+static inline void vcam_publish_bgra_to_shm(vcam_shm_arena_t *arena,
+                                            const uint8_t *bgra,
+                                            size_t bgra_stride,
+                                            uint32_t width,
+                                            uint32_t height,
+                                            uint64_t pts_ns) {
+    if (!arena || !bgra) return;
+    width  &= ~1u;
+    height &= ~1u;
+    if (width < 2 || height < 2 || width > VCAM_MAX_WIDTH || height > VCAM_MAX_HEIGHT) return;
+    if (bgra_stride < (size_t)width * 4u) return;
+
+    uint32_t cur_slot = atomic_load_explicit(&arena->active_slot, memory_order_relaxed);
+    uint32_t next_idx = (cur_slot + 1u) % VCAM_SHM_SLOTS;
+    vcam_shm_slot_t *slot = &arena->slots[next_idx];
+
+    uint64_t prev_seq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+    uint64_t odd_seq = (prev_seq & ~1ULL) + 1ULL;
+    atomic_store_explicit(&slot->seq, odd_seq, memory_order_release);
+
+    slot->width     = width;
+    slot->height    = height;
+    slot->y_stride  = width;
+    slot->uv_stride = width;
+    slot->pts_ns    = pts_ns;
+
+    for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *srow = bgra + (size_t)y * bgra_stride;
+        uint8_t *ydst = slot->y_plane + (size_t)y * width;
+        for (uint32_t x = 0; x < width; x++) {
+            int b = srow[x * 4u + 0u];
+            int g = srow[x * 4u + 1u];
+            int r = srow[x * 4u + 2u];
+            ydst[x] = vcam_clamp_u8((77 * r + 150 * g + 29 * b + 128) >> 8);
+        }
+    }
+
+    for (uint32_t y = 0; y < height; y += 2u) {
+        const uint8_t *r0 = bgra + (size_t)y * bgra_stride;
+        const uint8_t *r1 = bgra + (size_t)(y + 1u) * bgra_stride;
+        uint8_t *uvdst = slot->uv_plane + (size_t)(y / 2u) * width;
+        for (uint32_t x = 0; x < width; x += 2u) {
+            size_t o0 = (size_t)x * 4u;
+            size_t o1 = (size_t)(x + 1u) * 4u;
+            int b = (r0[o0 + 0] + r0[o1 + 0] + r1[o0 + 0] + r1[o1 + 0] + 2) >> 2;
+            int g = (r0[o0 + 1] + r0[o1 + 1] + r1[o0 + 1] + r1[o1 + 1] + 2) >> 2;
+            int r = (r0[o0 + 2] + r0[o1 + 2] + r1[o0 + 2] + r1[o1 + 2] + 2) >> 2;
+            uvdst[x]      = vcam_clamp_u8(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128);
+            uvdst[x + 1u] = vcam_clamp_u8(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128);
+        }
+    }
+
+    atomic_store_explicit(&slot->seq, odd_seq + 1ULL, memory_order_release);
+    atomic_store_explicit(&arena->active_slot, next_idx, memory_order_release);
+}
+
+/* Headless-safe LUT-accelerated NV12 ('420f') aspect-fill rotator/scaler/mirror into shm */
+static inline void vcam_publish_nv12_transformed_to_shm(vcam_shm_arena_t *arena,
+                                                        const uint8_t *src_y,  size_t src_y_stride,
+                                                        const uint8_t *src_uv, size_t src_uv_stride,
+                                                        uint32_t src_w,        uint32_t src_h,
+                                                        uint32_t dst_w,        uint32_t dst_h,
+                                                        int rotation_deg,      bool mirror_horiz,
+                                                        uint64_t pts_ns) {
+    if (!arena || !src_y || !src_uv) return;
+    src_w &= ~1u;
+    src_h &= ~1u;
+    dst_w &= ~1u;
+    dst_h &= ~1u;
+    if (src_w < 2 || src_h < 2 || dst_w < 2 || dst_h < 2 ||
+        dst_w > VCAM_MAX_WIDTH || dst_h > VCAM_MAX_HEIGHT) {
+        return;
+    }
+    if (src_y_stride < src_w || src_uv_stride < src_w) return;
+
+    int rot = ((rotation_deg % 360) + 360) % 360;
+    uint32_t rot_w = (rot == 90 || rot == 270) ? src_h : src_w;
+    uint32_t rot_h = (rot == 90 || rot == 270) ? src_w : src_h;
+
+    uint64_t lhs = (uint64_t)rot_w * (uint64_t)dst_h;
+    uint64_t rhs = (uint64_t)dst_w * (uint64_t)rot_h;
+    uint32_t vis_w = rot_w;
+    uint32_t vis_h = rot_h;
+    uint32_t off_x = 0;
+    uint32_t off_y = 0;
+    if (lhs >= rhs) {
+        vis_w = (uint32_t)(rhs / dst_h);
+        if (vis_w < 1u) vis_w = 1u;
+        off_x = (rot_w - vis_w) / 2u;
+    } else {
+        vis_h = (uint32_t)(lhs / dst_w);
+        if (vis_h < 1u) vis_h = 1u;
+        off_y = (rot_h - vis_h) / 2u;
+    }
+
+    uint32_t rx_lut[VCAM_MAX_WIDTH];
+    uint32_t ry_lut[VCAM_MAX_HEIGHT];
+    for (uint32_t dx = 0; dx < dst_w; dx++) {
+        uint32_t mx = mirror_horiz ? (dst_w - 1u - dx) : dx;
+        uint32_t rx = off_x + (uint32_t)(((uint64_t)mx * vis_w) / dst_w);
+        rx_lut[dx] = rx < rot_w ? rx : (rot_w - 1u);
+    }
+    for (uint32_t dy = 0; dy < dst_h; dy++) {
+        uint32_t ry = off_y + (uint32_t)(((uint64_t)dy * vis_h) / dst_h);
+        ry_lut[dy] = ry < rot_h ? ry : (rot_h - 1u);
+    }
+
+    uint32_t cur_slot = atomic_load_explicit(&arena->active_slot, memory_order_relaxed);
+    uint32_t next_idx = (cur_slot + 1u) % VCAM_SHM_SLOTS;
+    vcam_shm_slot_t *slot = &arena->slots[next_idx];
+
+    uint64_t prev_seq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+    uint64_t odd_seq = (prev_seq & ~1ULL) + 1ULL;
+    atomic_store_explicit(&slot->seq, odd_seq, memory_order_release);
+
+    slot->width     = dst_w;
+    slot->height    = dst_h;
+    slot->y_stride  = dst_w;
+    slot->uv_stride = dst_w;
+    slot->pts_ns    = pts_ns;
+
+    for (uint32_t dy = 0; dy < dst_h; dy++) {
+        uint32_t ry = ry_lut[dy];
+        uint8_t *ydst = slot->y_plane + (size_t)dy * dst_w;
+        if (rot == 0) {
+            const uint8_t *srow = src_y + (size_t)ry * src_y_stride;
+            for (uint32_t dx = 0; dx < dst_w; dx++) ydst[dx] = srow[rx_lut[dx]];
+        } else if (rot == 90) {
+            uint32_t sx = ry;
+            for (uint32_t dx = 0; dx < dst_w; dx++) {
+                uint32_t sy = src_h - 1u - rx_lut[dx];
+                ydst[dx] = src_y[(size_t)sy * src_y_stride + sx];
+            }
+        } else if (rot == 180) {
+            const uint8_t *srow = src_y + (size_t)(src_h - 1u - ry) * src_y_stride;
+            for (uint32_t dx = 0; dx < dst_w; dx++) ydst[dx] = srow[src_w - 1u - rx_lut[dx]];
+        } else {
+            uint32_t sx = src_w - 1u - ry;
+            for (uint32_t dx = 0; dx < dst_w; dx++) {
+                uint32_t sy = rx_lut[dx];
+                ydst[dx] = src_y[(size_t)sy * src_y_stride + sx];
+            }
+        }
+    }
+
+    for (uint32_t dy = 0; dy < dst_h; dy += 2u) {
+        uint32_t ry = ry_lut[dy];
+        uint8_t *uvdst = slot->uv_plane + (size_t)(dy / 2u) * dst_w;
+        for (uint32_t dx = 0; dx < dst_w; dx += 2u) {
+            uint32_t rx = rx_lut[dx];
+            uint32_t sx, sy;
+            if (rot == 0)        { sx = rx;              sy = ry; }
+            else if (rot == 90)  { sx = ry;              sy = src_h - 1u - rx; }
+            else if (rot == 180) { sx = src_w - 1u - rx; sy = src_h - 1u - ry; }
+            else                 { sx = src_w - 1u - ry; sy = rx; }
+            const uint8_t *uvp = src_uv + (size_t)(sy / 2u) * src_uv_stride + (size_t)(sx & ~1u);
+            uvdst[dx]      = uvp[0];
+            uvdst[dx + 1u] = uvp[1];
+        }
+    }
+
+    atomic_store_explicit(&slot->seq, odd_seq + 1ULL, memory_order_release);
+    atomic_store_explicit(&arena->active_slot, next_idx, memory_order_release);
+}
+
 /* Tear-free 8-bit NV12 ('420f'/'420v') reader with dimension-transition scaling */
 static inline bool vcam_shm_copy_nv12_to_planes(const vcam_shm_arena_t *arena,
                                                 uint8_t *dst_y,  size_t dst_y_stride,

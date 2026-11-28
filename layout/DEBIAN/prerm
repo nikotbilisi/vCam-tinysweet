@@ -3,6 +3,7 @@ set -e
 
 case "$1" in
     remove|upgrade|deconfigure)
+        launchctl bootout user/501/com.tinysweet.vcamd 2>/dev/null || true
         launchctl bootout system/com.tinysweet.vcamd 2>/dev/null || true
         ;;
 esac

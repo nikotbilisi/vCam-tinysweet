@@ -120,11 +120,49 @@ static void test_monotonic_heartbeat(void) {
     assert(vcam_heartbeat_is_fresh(5000, 4000, 3000) == false);
 }
 
+static void test_headless_publishers(void) {
+    vcam_shm_arena_t *arena = (vcam_shm_arena_t *)calloc(1, sizeof(vcam_shm_arena_t));
+    assert(arena != NULL);
+    arena->magic = VCAM_SHM_MAGIC;
+
+    /* 1. Pure white 4x4 BGRA -> NV12 (Y=255, Cb=128, Cr=128) */
+    uint8_t bgra[4 * 4 * 4];
+    memset(bgra, 0xFF, sizeof(bgra));
+    vcam_publish_bgra_to_shm(arena, bgra, 16, 4, 4, 1234ULL);
+    uint8_t out_y[16] = {0};
+    uint8_t out_uv[8] = {0};
+    assert(vcam_shm_copy_nv12_to_planes(arena, out_y, 4, out_uv, 4, 4, 4) == true);
+    assert(out_y[0] == 255 && out_y[15] == 255);
+    assert(out_uv[0] == 128 && out_uv[1] == 128);
+
+    /* 2. NV12 90-degree CW rotation + mirror on 4x2 -> 4x4, plus odd-dimension 5x3 guard */
+    uint8_t src_y[8]  = { 10, 20, 30, 40,
+                          50, 60, 70, 80 };
+    uint8_t src_uv[4] = { 100, 110, 120, 130 };
+    for (int rot = 0; rot < 360; rot += 90) {
+        vcam_publish_nv12_transformed_to_shm(arena, src_y, 4, src_uv, 4, 4, 2, 4, 4, rot, true, 5678ULL);
+        assert(vcam_shm_copy_nv12_to_planes(arena, out_y, 4, out_uv, 4, 4, 4) == true);
+    }
+
+    uint8_t odd_y[5 * 3];
+    uint8_t odd_uv[6 * 1];
+    memset(odd_y, 90, sizeof(odd_y));
+    memset(odd_uv, 128, sizeof(odd_uv));
+    for (int rot = 0; rot < 360; rot += 90) {
+        vcam_publish_nv12_transformed_to_shm(arena, odd_y, 5, odd_uv, 6, 5, 3, 4, 4, rot, false, 9999ULL);
+        assert(vcam_shm_copy_nv12_to_planes(arena, out_y, 4, out_uv, 4, 4, 4) == true);
+        assert(out_y[0] == 90 && out_uv[0] == 128);
+    }
+
+    free(arena);
+}
+
 int main(void) {
     test_diag_bit_packing();
     test_pts_vfr_selector();
     test_nv12_and_p010_seqlock_arena();
     test_monotonic_heartbeat();
-    puts("All VCam ABI, VFR PTS, NV12/P010 seqlock, and heartbeat tests passed.");
+    test_headless_publishers();
+    puts("All VCam ABI, VFR PTS, NV12/P010 seqlock, publisher, and heartbeat tests passed.");
     return 0;
 }

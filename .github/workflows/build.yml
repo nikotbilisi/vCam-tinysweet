@@ -110,13 +110,10 @@ jobs:
               "daemon/entitlements.plist missing com.apple.private.memorystatus (6 MB Jetsam cap)"
           )
 
-          # Permanent regression guard: headless daemon must never use EAGL/GPU CIContext (@NO)
+          # Permanent regression guard: headless daemon must NEVER link or use CoreImage/CIContext
           vcamd_src = open("daemon/vcamd.m", "r", encoding="utf-8").read()
-          assert "kCIContextUseSoftwareRenderer: @YES" in vcamd_src, (
-              "daemon/vcamd.m must use software CoreImage renderer (GPU/EAGL crashes headless daemons)"
-          )
-          assert "kCIContextUseSoftwareRenderer: @NO" not in vcamd_src, (
-              "Refusing GPU/EAGL CIContext in headless LaunchDaemon vcamd"
+          assert "CoreImage" not in vcamd_src and "CIContext" not in vcamd_src, (
+              "Refusing CoreImage/CIContext in headless vcamd (crashes in CI::GLContext on iOS 16-18)"
           )
           assert "dispatch_main();" in vcamd_src, "daemon/vcamd.m must drive GCD sources with dispatch_main()"
 
@@ -393,7 +390,10 @@ jobs:
           )
           check_embedded_entitlements(vcam_app_bin, app_fat, required_slices, req_ent_keys)
 
-          # 2. Enforce thin-hook isolation & zero SpringBoard injection
+          vcamd_otool = subprocess.check_output(["otool", "-L", vcamd_bin], text=True)
+          for forbidden_daemon in ("CoreImage.framework", "OpenGLES.framework", "UIKit.framework"):
+              if forbidden_daemon in vcamd_otool:
+                  sys.exit(f"vcamd links {forbidden_daemon}; headless daemon must not link GPU/UI frameworks!")
           assert not os.path.exists(os.path.join(dylib_base, "vcam_menu.dylib")), (
               "SpringBoard injection dylib should not be present!"
           )

@@ -9,15 +9,17 @@ fi
 
 RUN_DIR="${PREFIX}/var/run/vcamd"
 mkdir -p "$RUN_DIR"
-chown 501:501 "$RUN_DIR" 2>/dev/null || true
+chown -R 501:501 "$RUN_DIR" 2>/dev/null || true
 chmod 0755 "$RUN_DIR"
 
 PLIST="${PREFIX}/Library/LaunchDaemons/com.tinysweet.vcamd.plist"
 if [ -f "$PLIST" ]; then
     chown 0:0 "$PLIST"
     chmod 0644 "$PLIST"
+    launchctl bootout user/501/com.tinysweet.vcamd 2>/dev/null || true
     launchctl bootout system/com.tinysweet.vcamd 2>/dev/null || true
     launchctl bootstrap system "$PLIST" 2>/dev/null || true
+    launchctl kickstart -k system/com.tinysweet.vcamd 2>/dev/null || true
 fi
 
 APP_DIR="${PREFIX}/Applications/VCam.app"

@@ -1,11 +1,12 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <ImageIO/ImageIO.h>
 #import <dlfcn.h>
 #import <fcntl.h>
+#import <math.h>
 #import <notify.h>
 #import <signal.h>
 #import <stdlib.h>
@@ -49,13 +50,144 @@ static NSString *vcamd_run_directory(void) {
     return @"/var/jb/var/run/vcamd";
 }
 
-static vcam_shm_arena_t *vcamd_open_shm_arena(NSString *runDir) {
-    [[NSFileManager defaultManager] createDirectoryAtPath:runDir
-                              withIntermediateDirectories:YES
-                                               attributes:@{NSFilePosixPermissions: @0755}
-                                                    error:nil];
-    chmod(runDir.fileSystemRepresentation, 0755);
+static int vcamd_rotation_degrees_from_transform(CGAffineTransform t) {
+    const double kPi = 3.14159265358979323846;
+    double rad = atan2(t.b, t.a);
+    int deg = (int)llround(rad * (180.0 / kPi));
+    deg = ((deg % 360) + 360) % 360;
+    if (deg >= 45 && deg < 135)  return 90;
+    if (deg >= 135 && deg < 225) return 180;
+    if (deg >= 225 && deg < 315) return 270;
+    return 0;
+}
 
+/* Pure CPU ImageIO + CoreGraphics aspect-fill render -> C11 BGRA-to-NV12 shm publish.
+ * Uses unlinked MAP_SHARED vnode backing for transient BGRA rasterization and releases
+ * CGImageRef immediately so steady-state dirty RAM stays < 2 MB even under strict Jetsam caps. */
+static bool vcamd_publish_image_file_to_shm(vcam_shm_arena_t *arena,
+                                            NSString *runDir,
+                                            NSString *imagePath,
+                                            uint32_t targetW,
+                                            uint32_t targetH,
+                                            bool mirrorHoriz) {
+    if (!arena || !runDir || imagePath.length == 0) return false;
+    targetW = (targetW < 16 || targetW > VCAM_MAX_WIDTH)  ? 1080 : (targetW & ~1u);
+    targetH = (targetH < 16 || targetH > VCAM_MAX_HEIGHT) ? 1920 : (targetH & ~1u);
+
+    bool published = false;
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithPath:imagePath];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        if (!src) return false;
+
+        uint32_t maxDim = targetW > targetH ? targetW : targetH;
+        NSDictionary *opts = @{
+            (NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (NSString *)kCGImageSourceThumbnailMaxPixelSize: @(maxDim)
+        };
+        CGImageRef cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+        CFRelease(src);
+        if (!cgImg) return false;
+
+        size_t srcW = CGImageGetWidth(cgImg);
+        size_t srcH = CGImageGetHeight(cgImg);
+        if (srcW < 2 || srcH < 2) {
+            CGImageRelease(cgImg);
+            return false;
+        }
+
+        size_t stride = (size_t)targetW * 4u;
+        size_t bufBytes = stride * (size_t)targetH;
+        uint8_t *bgra = NULL;
+        bool bgraMmap = false;
+
+        NSString *scratchPath = [runDir stringByAppendingPathComponent:@".scratch_bgra.tmp"];
+        int sfd = open(scratchPath.fileSystemRepresentation, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (sfd >= 0) {
+            (void)unlink(scratchPath.fileSystemRepresentation);
+            if (ftruncate(sfd, (off_t)bufBytes) == 0) {
+                void *m = mmap(NULL, bufBytes, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+                if (m != MAP_FAILED) {
+                    bgra = (uint8_t *)m;
+                    bgraMmap = true;
+                }
+            }
+            close(sfd);
+        }
+        if (!bgra) {
+            bgra = (uint8_t *)calloc(targetH, stride);
+        }
+
+        if (bgra) {
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(
+                bgra, targetW, targetH, 8, stride, cs,
+                (CGBitmapInfo)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little
+            );
+            CGColorSpaceRelease(cs);
+
+            if (ctx) {
+                CGContextClearRect(ctx, CGRectMake(0.0, 0.0, (CGFloat)targetW, (CGFloat)targetH));
+                CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+                if (mirrorHoriz) {
+                    CGContextTranslateCTM(ctx, (CGFloat)targetW, 0.0);
+                    CGContextScaleCTM(ctx, -1.0, 1.0);
+                }
+                CGFloat sx = (CGFloat)targetW / (CGFloat)srcW;
+                CGFloat sy = (CGFloat)targetH / (CGFloat)srcH;
+                CGFloat scale = MAX(sx, sy);
+                CGFloat drawW = (CGFloat)srcW * scale;
+                CGFloat drawH = (CGFloat)srcH * scale;
+                CGFloat drawX = ((CGFloat)targetW - drawW) * 0.5;
+                CGFloat drawY = ((CGFloat)targetH - drawH) * 0.5;
+                CGContextDrawImage(ctx, CGRectMake(drawX, drawY, drawW, drawH), cgImg);
+                CGContextRelease(ctx);
+
+                vcam_publish_bgra_to_shm(arena, bgra, stride, targetW, targetH, 0ULL);
+                published = true;
+            }
+
+            if (bgraMmap) {
+                munmap(bgra, bufBytes);
+            } else {
+                free(bgra);
+            }
+        }
+        CGImageRelease(cgImg);
+    }
+    return published;
+}
+
+static void vcamd_publish_video_sample_to_shm(vcam_shm_arena_t *arena,
+                                              CMSampleBufferRef sample,
+                                              uint32_t targetW,
+                                              uint32_t targetH,
+                                              int rotDeg,
+                                              bool mirrorHoriz) {
+    if (!arena || !sample) return;
+    CVImageBufferRef ib = CMSampleBufferGetImageBuffer(sample);
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+    double ptsSec = CMTIME_IS_NUMERIC(pts) ? CMTimeGetSeconds(pts) : 0.0;
+    if (ib && CVPixelBufferGetPlaneCount(ib) >= 2 &&
+        CVPixelBufferLockBaseAddress(ib, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+        const uint8_t *srcY  = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(ib, 0);
+        const uint8_t *srcUV = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(ib, 1);
+        size_t strideY  = CVPixelBufferGetBytesPerRowOfPlane(ib, 0);
+        size_t strideUV = CVPixelBufferGetBytesPerRowOfPlane(ib, 1);
+        uint32_t srcW   = (uint32_t)CVPixelBufferGetWidth(ib);
+        uint32_t srcH   = (uint32_t)CVPixelBufferGetHeight(ib);
+        uint64_t ptsNs  = ptsSec > 0.0 ? (uint64_t)(ptsSec * 1e9) : 0ULL;
+
+        vcam_publish_nv12_transformed_to_shm(
+            arena, srcY, strideY, srcUV, strideUV,
+            srcW, srcH, targetW, targetH, rotDeg, mirrorHoriz, ptsNs
+        );
+        CVPixelBufferUnlockBaseAddress(ib, kCVPixelBufferLock_ReadOnly);
+    }
+}
+
+static vcam_shm_arena_t *vcamd_open_shm_arena(NSString *runDir) {
     NSString *shmPath = [runDir stringByAppendingPathComponent:@"frame.shm"];
     int fd = open(shmPath.fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return NULL;
@@ -79,80 +211,6 @@ static vcam_shm_arena_t *vcamd_open_shm_arena(NSString *runDir) {
     atomic_store_explicit(&arena->writer_heartbeat_ms, vcamd_monotonic_ms(), memory_order_release);
     arena->magic = VCAM_SHM_MAGIC;
     return arena;
-}
-
-static void vcamd_publish_ciimage_to_shm(vcam_shm_arena_t *arena,
-                                         CIContext *ciCtx,
-                                         CIImage *srcImage,
-                                         uint32_t targetW,
-                                         uint32_t targetH,
-                                         bool mirrorHoriz,
-                                         uint64_t ptsNs) {
-    if (!arena || !ciCtx || !srcImage) return;
-    targetW = (targetW < 16 || targetW > VCAM_MAX_WIDTH)  ? 1080 : (targetW & ~1u);
-    targetH = (targetH < 16 || targetH > VCAM_MAX_HEIGHT) ? 1920 : (targetH & ~1u);
-
-    NSDictionary *attrs = @{
-        (NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
-    };
-    CVPixelBufferRef nv12 = NULL;
-    if (CVPixelBufferCreate(kCFAllocatorDefault, targetW, targetH,
-                            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                            (__bridge CFDictionaryRef)attrs, &nv12) != kCVReturnSuccess || !nv12) {
-        return;
-    }
-
-    CGRect extent = srcImage.extent;
-    if (extent.size.width > 1.0 && extent.size.height > 1.0) {
-        CGFloat sx = (CGFloat)targetW / extent.size.width;
-        CGFloat sy = (CGFloat)targetH / extent.size.height;
-        CGFloat scale = MAX(sx, sy);
-        CIImage *scaled = [srcImage imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
-        CGFloat ox = (scaled.extent.size.width - (CGFloat)targetW) * 0.5 + scaled.extent.origin.x;
-        CGFloat oy = (scaled.extent.size.height - (CGFloat)targetH) * 0.5 + scaled.extent.origin.y;
-        CIImage *cropped = [[scaled imageByCroppingToRect:CGRectMake(ox, oy, targetW, targetH)]
-            imageByApplyingTransform:CGAffineTransformMakeTranslation(-ox, -oy)];
-        if (mirrorHoriz) {
-            cropped = [[cropped imageByApplyingTransform:CGAffineTransformMakeScale(-1.0, 1.0)]
-                imageByApplyingTransform:CGAffineTransformMakeTranslation((CGFloat)targetW, 0.0)];
-        }
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        [ciCtx render:cropped toCVPixelBuffer:nv12 bounds:CGRectMake(0, 0, targetW, targetH) colorSpace:cs];
-        CGColorSpaceRelease(cs);
-    }
-
-    if (CVPixelBufferLockBaseAddress(nv12, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
-        uint32_t curSlot = atomic_load_explicit(&arena->active_slot, memory_order_relaxed);
-        uint32_t nextIdx = (curSlot + 1u) % VCAM_SHM_SLOTS;
-        vcam_shm_slot_t *slot = &arena->slots[nextIdx];
-
-        uint64_t prevSeq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
-        uint64_t oddSeq = (prevSeq & ~1ULL) + 1ULL;
-        atomic_store_explicit(&slot->seq, oddSeq, memory_order_release);
-
-        slot->width     = targetW;
-        slot->height    = targetH;
-        slot->y_stride  = targetW;
-        slot->uv_stride = targetW;
-        slot->pts_ns    = ptsNs;
-
-        const uint8_t *srcY  = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(nv12, 0);
-        const uint8_t *srcUV = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(nv12, 1);
-        size_t sStrideY  = CVPixelBufferGetBytesPerRowOfPlane(nv12, 0);
-        size_t sStrideUV = CVPixelBufferGetBytesPerRowOfPlane(nv12, 1);
-
-        for (uint32_t y = 0; y < targetH; y++) {
-            memcpy(slot->y_plane + (size_t)y * targetW, srcY + (size_t)y * sStrideY, targetW);
-        }
-        for (uint32_t y = 0; y < targetH / 2u; y++) {
-            memcpy(slot->uv_plane + (size_t)y * targetW, srcUV + (size_t)y * sStrideUV, targetW);
-        }
-
-        atomic_store_explicit(&slot->seq, oddSeq + 1ULL, memory_order_release);
-        atomic_store_explicit(&arena->active_slot, nextIdx, memory_order_release);
-        CVPixelBufferUnlockBaseAddress(nv12, kCVPixelBufferLock_ReadOnly);
-    }
-    CVPixelBufferRelease(nv12);
 }
 
 static void vcamd_read_active_camera_size(int diagCapTok, int diagMsdTok, uint32_t *outW, uint32_t *outH) {
@@ -192,18 +250,26 @@ int main(void) {
         signal(SIGTERM, SIG_IGN);
         signal(SIGINT, SIG_IGN);
 
-        /* Raise default 6 MB LaunchDaemon Jetsam cap to 128 MB for 1080p AVAssetReader + CoreImage */
-        vcamd_raise_jetsam_limit_mb(128u);
+        /* 1. Raise Jetsam cap to 256 MB, prepare runDir, drop to mobile (501) if started as root */
+        vcamd_raise_jetsam_limit_mb(256u);
 
         NSString *runDir = vcamd_run_directory();
+        [[NSFileManager defaultManager] createDirectoryAtPath:runDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:@{NSFilePosixPermissions: @0755}
+                                                        error:nil];
+        chmod(runDir.fileSystemRepresentation, 0755);
+        if (getuid() == 0) {
+            (void)chown(runDir.fileSystemRepresentation, 501, 501);
+            NSString *shmExisting = [runDir stringByAppendingPathComponent:@"frame.shm"];
+            (void)chown(shmExisting.fileSystemRepresentation, 501, 501);
+            (void)setgid(501);
+            (void)setuid(501);
+        }
+
         vcam_shm_arena_t *arena = vcamd_open_shm_arena(runDir);
         if (!arena) return 1;
 
-        /* Strictly CPU software renderer: headless iOS daemons crash in CI::GLContext/EAGL with GPU @NO */
-        CIContext *ciCtx = [CIContext contextWithOptions:@{
-            kCIContextUseSoftwareRenderer: @YES,
-            kCIContextCacheIntermediates: @NO
-        }];
         int ctrlTok = NOTIFY_TOKEN_INVALID;
         int reloadTok = NOTIFY_TOKEN_INVALID;
         int hbTok = NOTIFY_TOKEN_INVALID;
@@ -220,12 +286,18 @@ int main(void) {
         notify_register_check(VCAM_NOTIFY_DIAG2_CAP, &diag2CapTok);
         notify_register_check(VCAM_NOTIFY_DIAG2_MSD, &diag2MsdTok);
 
+        /* Publish initial heartbeat immediately before entering timer loop */
+        uint64_t bootMs = vcamd_monotonic_ms();
+        atomic_store_explicit(&arena->writer_heartbeat_ms, bootMs, memory_order_release);
+        if (hbTok != NOTIFY_TOKEN_INVALID) notify_set_state(hbTok, bootMs);
+
         __block AVURLAsset *videoAsset = nil;
         __block AVAssetTrack *videoTrack = nil;
         __block AVAssetReader *videoReader = nil;
         __block AVAssetReaderTrackOutput *videoOut = nil;
         __block CMSampleBufferRef stagedSample = NULL;
-        __block CIImage *staticImage = nil;
+        __block NSString *staticImagePath = nil;
+        __block int videoRotDeg = 0;
         __block uint64_t mediaGen = 0;
         __block uint64_t staticPublishedGen = 0;
         __block uint32_t staticPublishedW = 0;
@@ -239,10 +311,10 @@ int main(void) {
         __block double lastCamActivityHost = vcamd_host_seconds();
         __block bool videoPausedForIdle = false;
         __block bool videoPrimedFrame = false;
+        __block bool wasHalted = false;
 
         NSString *configPath = [runDir stringByAppendingPathComponent:@"active.plist"];
 
-        /* Fast loop restart: reuses open AVURLAsset & AVAssetTrack without re-parsing disk plist */
         BOOL (^restartVideoReader)(void) = ^BOOL(void) {
             if (stagedSample) { CFRelease(stagedSample); stagedSample = NULL; }
             if (videoReader) { [videoReader cancelReading]; videoReader = nil; }
@@ -275,10 +347,15 @@ int main(void) {
             videoOut = nil;
             videoTrack = nil;
             videoAsset = nil;
-            staticImage = nil;
+            staticImagePath = nil;
             clipFirstPts = -1.0;
             videoPrimedFrame = false;
             mediaGen++;
+
+            uint64_t ctrlNow = 0;
+            if (ctrlTok != NOTIFY_TOKEN_INVALID) notify_get_state(ctrlTok, &ctrlNow);
+            bool mirrorNow = (ctrlNow & VCAM_CTRL_MIRROR_HORIZ) != 0;
+            vcamd_read_active_camera_size(diagCapTok, diagMsdTok, &targetW, &targetH);
 
             NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:configPath];
             NSString *mediaFile = [cfg[@"mediaFile"] isKindOfClass:[NSString class]] ? cfg[@"mediaFile"] : @"";
@@ -301,7 +378,15 @@ int main(void) {
                 if (asset && track) {
                     videoAsset = asset;
                     videoTrack = track;
+                    videoRotDeg = vcamd_rotation_degrees_from_transform(track.preferredTransform);
                     if (restartVideoReader()) {
+                        CMSampleBufferRef first = [videoOut copyNextSampleBuffer];
+                        if (first) {
+                            vcamd_publish_video_sample_to_shm(arena, first, targetW, targetH, videoRotDeg, mirrorNow);
+                            CFRelease(first);
+                            videoPrimedFrame = true;
+                            clipStartHost = vcamd_host_seconds();
+                        }
                         atomic_store_explicit(&arena->media_state, VCAM_MEDIA_ACTIVE_VIDEO, memory_order_release);
                         return;
                     }
@@ -310,10 +395,12 @@ int main(void) {
                 }
                 atomic_store_explicit(&arena->media_state, VCAM_MEDIA_DECODE_ERR, memory_order_release);
             } else {
-                CIImage *img = [CIImage imageWithContentsOfURL:[NSURL fileURLWithPath:mediaPath]
-                                                       options:@{kCIImageApplyOrientationProperty: @YES}];
-                if (img) {
-                    staticImage = img;
+                if (vcamd_publish_image_file_to_shm(arena, runDir, mediaPath, targetW, targetH, mirrorNow)) {
+                    staticImagePath = mediaPath;
+                    staticPublishedGen = mediaGen;
+                    staticPublishedW = targetW;
+                    staticPublishedH = targetH;
+                    staticPublishedMirror = mirrorNow;
                     atomic_store_explicit(&arena->media_state, VCAM_MEDIA_ACTIVE_IMAGE, memory_order_release);
                 } else {
                     atomic_store_explicit(&arena->media_state, VCAM_MEDIA_DECODE_ERR, memory_order_release);
@@ -351,20 +438,27 @@ int main(void) {
                 uint64_t ctrl = 0;
                 if (ctrlTok != NOTIFY_TOKEN_INVALID) notify_get_state(ctrlTok, &ctrl);
                 if ((ctrl & VCAM_CTRL_ENABLED) == 0 || (ctrl & VCAM_CTRL_PAUSED) != 0) {
+                    wasHalted = true;
                     return;
+                }
+                if (wasHalted) {
+                    wasHalted = false;
+                    clipStartHost = nowHost;
+                    clipFirstPts = -1.0;
                 }
 
                 bool mirror = (ctrl & VCAM_CTRL_MIRROR_HORIZ) != 0;
                 vcamd_read_active_camera_size(diagCapTok, diagMsdTok, &targetW, &targetH);
 
-                if (staticImage) {
+                if (staticImagePath) {
                     if (staticPublishedGen != mediaGen || staticPublishedW != targetW ||
                         staticPublishedH != targetH || staticPublishedMirror != mirror) {
-                        vcamd_publish_ciimage_to_shm(arena, ciCtx, staticImage, targetW, targetH, mirror, 0);
-                        staticPublishedGen = mediaGen;
-                        staticPublishedW = targetW;
-                        staticPublishedH = targetH;
-                        staticPublishedMirror = mirror;
+                        if (vcamd_publish_image_file_to_shm(arena, runDir, staticImagePath, targetW, targetH, mirror)) {
+                            staticPublishedGen = mediaGen;
+                            staticPublishedW = targetW;
+                            staticPublishedH = targetH;
+                            staticPublishedMirror = mirror;
+                        }
                     }
                     return;
                 }
@@ -412,16 +506,8 @@ int main(void) {
                     }
 
                     if (dueSample) {
-                        CVImageBufferRef ib = CMSampleBufferGetImageBuffer(dueSample);
-                        CMTime pts = CMSampleBufferGetPresentationTimeStamp(dueSample);
-                        double ptsSec = CMTIME_IS_NUMERIC(pts) ? CMTimeGetSeconds(pts) : 0.0;
-                        if (ib) {
-                            CIImage *frameImg = [[CIImage imageWithCVPixelBuffer:ib]
-                                imageByApplyingTransform:videoTrack.preferredTransform];
-                            uint64_t ptsNs = ptsSec > 0.0 ? (uint64_t)(ptsSec * 1e9) : 0ULL;
-                            vcamd_publish_ciimage_to_shm(arena, ciCtx, frameImg, targetW, targetH, mirror, ptsNs);
-                            videoPrimedFrame = true;
-                        }
+                        vcamd_publish_video_sample_to_shm(arena, dueSample, targetW, targetH, videoRotDeg, mirror);
+                        videoPrimedFrame = true;
                         CFRelease(dueSample);
                     }
                 }
@@ -430,5 +516,4 @@ int main(void) {
         dispatch_resume(gPumpTimer);
     }
     dispatch_main();
-    return 0;
 }
