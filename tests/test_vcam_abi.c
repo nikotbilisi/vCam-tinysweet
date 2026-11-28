@@ -154,6 +154,23 @@ static void test_headless_publishers(void) {
         assert(out_y[0] == 90 && out_uv[0] == 128);
     }
 
+    /* 3. High-resolution camera sensors (>1920px, e.g. iPhone 2544x1432 & 4032x3024) must fit proportionally */
+    uint32_t fw = 0, fh = 0;
+    vcam_fit_shm_dims(2544, 1432, &fw, &fh);
+    assert(fw == 1920 && fh == 1080);
+    vcam_fit_shm_dims(4032, 3024, &fw, &fh);
+    assert(fw == 1920 && fh == 1440);
+    vcam_fit_shm_dims(3024, 4032, &fw, &fh);
+    assert(fw == 1440 && fh == 1920);
+    vcam_fit_shm_dims(1280, 720, &fw, &fh);
+    assert(fw == 1280 && fh == 720);
+    vcam_fit_shm_dims(0, 0, &fw, &fh);
+    assert(fw == 1080 && fh == 1920);
+
+    /* Ensure publishing with dst_w=2544, dst_h=1432 succeeds instead of dropping the frame */
+    vcam_publish_nv12_transformed_to_shm(arena, src_y, 4, src_uv, 4, 4, 2, 2544, 1432, 0, false, 7777ULL);
+    assert(vcam_shm_copy_nv12_to_planes(arena, out_y, 4, out_uv, 4, 4, 4) == true);
+
     free(arena);
 }
 

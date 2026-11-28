@@ -71,8 +71,7 @@ static bool vcamd_publish_image_file_to_shm(vcam_shm_arena_t *arena,
                                             uint32_t targetH,
                                             bool mirrorHoriz) {
     if (!arena || !runDir || imagePath.length == 0) return false;
-    targetW = (targetW < 16 || targetW > VCAM_MAX_WIDTH)  ? 1080 : (targetW & ~1u);
-    targetH = (targetH < 16 || targetH > VCAM_MAX_HEIGHT) ? 1920 : (targetH & ~1u);
+    vcam_fit_shm_dims(targetW, targetH, &targetW, &targetH);
 
     bool published = false;
     @autoreleasepool {
@@ -218,16 +217,14 @@ static void vcamd_read_active_camera_size(int diagCapTok, int diagMsdTok, uint32
     if (diagCapTok != NOTIFY_TOKEN_INVALID && notify_get_state(diagCapTok, &raw) == NOTIFY_STATUS_OK && raw != 0) {
         vcam_diag1_t d = vcam_unpack_diag1(raw);
         if (d.cam_width >= 16 && d.cam_height >= 16) {
-            *outW = d.cam_width;
-            *outH = d.cam_height;
+            vcam_fit_shm_dims(d.cam_width, d.cam_height, outW, outH);
             return;
         }
     }
     if (diagMsdTok != NOTIFY_TOKEN_INVALID && notify_get_state(diagMsdTok, &raw) == NOTIFY_STATUS_OK && raw != 0) {
         vcam_diag1_t d = vcam_unpack_diag1(raw);
         if (d.cam_width >= 16 && d.cam_height >= 16) {
-            *outW = d.cam_width;
-            *outH = d.cam_height;
+            vcam_fit_shm_dims(d.cam_width, d.cam_height, outW, outH);
             return;
         }
     }

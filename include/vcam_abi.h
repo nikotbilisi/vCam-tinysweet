@@ -224,6 +224,33 @@ static inline uint8_t vcam_clamp_u8(int v) {
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
+/* Proportionally fit arbitrary camera sensor dimensions (e.g. 2544x1432, 4032x3024, 4K)
+ * into the VCAM_MAX_WIDTH x VCAM_MAX_HEIGHT shared-memory slot preserving aspect ratio. */
+static inline void vcam_fit_shm_dims(uint32_t cam_w, uint32_t cam_h, uint32_t *out_w, uint32_t *out_h) {
+    uint32_t w = cam_w;
+    uint32_t h = cam_h;
+    if (w < 16u || h < 16u) {
+        w = 1080u;
+        h = 1920u;
+    } else if (w > VCAM_MAX_WIDTH || h > VCAM_MAX_HEIGHT) {
+        if ((uint64_t)w * (uint64_t)VCAM_MAX_HEIGHT >= (uint64_t)h * (uint64_t)VCAM_MAX_WIDTH) {
+            h = (uint32_t)(((uint64_t)h * (uint64_t)VCAM_MAX_WIDTH) / (uint64_t)w);
+            w = VCAM_MAX_WIDTH;
+        } else {
+            w = (uint32_t)(((uint64_t)w * (uint64_t)VCAM_MAX_HEIGHT) / (uint64_t)h);
+            h = VCAM_MAX_HEIGHT;
+        }
+    }
+    w &= ~1u;
+    h &= ~1u;
+    if (w < 2u) w = 2u;
+    if (h < 2u) h = 2u;
+    if (w > VCAM_MAX_WIDTH)  w = VCAM_MAX_WIDTH;
+    if (h > VCAM_MAX_HEIGHT) h = VCAM_MAX_HEIGHT;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
 /* Headless-safe pure C11 BGRA -> full-range NV12 ('420f') publisher (zero GPU/CoreImage) */
 static inline void vcam_publish_bgra_to_shm(vcam_shm_arena_t *arena,
                                             const uint8_t *bgra,
@@ -292,8 +319,7 @@ static inline void vcam_publish_nv12_transformed_to_shm(vcam_shm_arena_t *arena,
     if (!arena || !src_y || !src_uv) return;
     src_w &= ~1u;
     src_h &= ~1u;
-    dst_w &= ~1u;
-    dst_h &= ~1u;
+    vcam_fit_shm_dims(dst_w, dst_h, &dst_w, &dst_h);
     if (src_w < 2 || src_h < 2 || dst_w < 2 || dst_h < 2 ||
         dst_w > VCAM_MAX_WIDTH || dst_h > VCAM_MAX_HEIGHT) {
         return;
@@ -427,24 +453,28 @@ static inline bool vcam_shm_copy_nv12_to_planes(const vcam_shm_arena_t *arena,
             memcpy(dst_uv + y * dst_uv_stride, slot->uv_plane + y * src_uvs, uv_row_bytes);
         }
     } else {
+        uint32_t x_step = (uint32_t)((((uint64_t)src_w) << 16) / (uint64_t)dst_w);
         for (size_t y = 0; y < dst_h; y++) {
             size_t sy = (y * src_h) / dst_h;
             const uint8_t *srow = slot->y_plane + sy * src_ys;
             uint8_t *drow = dst_y + y * dst_y_stride;
-            for (size_t x = 0; x < dst_w; x++) {
-                drow[x] = srow[(x * src_w) / dst_w];
+            uint32_t ax = 0;
+            for (size_t x = 0; x < dst_w; x++, ax += x_step) {
+                drow[x] = srow[ax >> 16];
             }
         }
         size_t dst_uv_h = dst_h / 2;
         size_t src_uv_h = src_h / 2;
         size_t dst_uv_pairs = dst_w / 2;
         size_t src_uv_pairs = src_w / 2;
+        uint32_t p_step = (uint32_t)((((uint64_t)src_uv_pairs) << 16) / (uint64_t)dst_uv_pairs);
         for (size_t y = 0; y < dst_uv_h; y++) {
             size_t sy = (y * src_uv_h) / dst_uv_h;
             const uint8_t *srow = slot->uv_plane + sy * src_uvs;
             uint8_t *drow = dst_uv + y * dst_uv_stride;
-            for (size_t p = 0; p < dst_uv_pairs; p++) {
-                size_t sp = (p * src_uv_pairs) / dst_uv_pairs;
+            uint32_t ap = 0;
+            for (size_t p = 0; p < dst_uv_pairs; p++, ap += p_step) {
+                size_t sp = (size_t)(ap >> 16);
                 drow[p * 2]     = srow[sp * 2];
                 drow[p * 2 + 1] = srow[sp * 2 + 1];
             }
@@ -506,24 +536,28 @@ static inline bool vcam_shm_copy_nv12_to_p010_planes(const vcam_shm_arena_t *are
             }
         }
     } else {
+        uint32_t x_step = (uint32_t)((((uint64_t)src_w) << 16) / (uint64_t)dst_w);
         for (size_t y = 0; y < dst_h; y++) {
             size_t sy = (y * src_h) / dst_h;
             const uint8_t *srow = slot->y_plane + sy * src_ys;
             uint16_t *drow = (uint16_t *)(void *)(dst_y + y * dst_y_stride);
-            for (size_t x = 0; x < dst_w; x++) {
-                drow[x] = vcam_u8_to_p010(srow[(x * src_w) / dst_w]);
+            uint32_t ax = 0;
+            for (size_t x = 0; x < dst_w; x++, ax += x_step) {
+                drow[x] = vcam_u8_to_p010(srow[ax >> 16]);
             }
         }
         size_t dst_uv_h = dst_h / 2;
         size_t src_uv_h = src_h / 2;
         size_t dst_uv_pairs = dst_w / 2;
         size_t src_uv_pairs = src_w / 2;
+        uint32_t p_step = (uint32_t)((((uint64_t)src_uv_pairs) << 16) / (uint64_t)dst_uv_pairs);
         for (size_t y = 0; y < dst_uv_h; y++) {
             size_t sy = (y * src_uv_h) / dst_uv_h;
             const uint8_t *srow = slot->uv_plane + sy * src_uvs;
             uint16_t *drow = (uint16_t *)(void *)(dst_uv + y * dst_uv_stride);
-            for (size_t p = 0; p < dst_uv_pairs; p++) {
-                size_t sp = (p * src_uv_pairs) / dst_uv_pairs;
+            uint32_t ap = 0;
+            for (size_t p = 0; p < dst_uv_pairs; p++, ap += p_step) {
+                size_t sp = (size_t)(ap >> 16);
                 drow[p * 2]     = vcam_u8_to_p010(srow[sp * 2]);
                 drow[p * 2 + 1] = vcam_u8_to_p010(srow[sp * 2 + 1]);
             }
