@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+
+if command -v jbroot >/dev/null 2>&1 || [ -d /rootfs ]; then
+    PREFIX=""
+else
+    PREFIX="/var/jb"
+fi
+
+case "$1" in
+    remove)
+        if command -v uicache >/dev/null 2>&1; then
+            uicache -u com.tinysweet.vcamapp 2>/dev/null || true
+        fi
+        rm -f "${PREFIX}/var/run/vcamd/frame.shm" 2>/dev/null || true
+        ;;
+    purge)
+        if command -v uicache >/dev/null 2>&1; then
+            uicache -u com.tinysweet.vcamapp 2>/dev/null || true
+        fi
+        rm -rf "${PREFIX}/var/run/vcamd" 2>/dev/null || true
+        ;;
+esac
+
+exit 0

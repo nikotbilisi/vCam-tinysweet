@@ -1,0 +1,130 @@
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#include "vcam_abi.h"
+
+static void test_diag_bit_packing(void) {
+    vcam_diag1_t in1 = {
+        .hook_state  = VCAM_HOOK_INSTALLED,
+        .attempts    = 61,
+        .enabled     = true,
+        .shm_mapped  = true,
+        .frame_fresh = false,
+        .last_errno  = 13,
+        .media_state = VCAM_MEDIA_ACTIVE_VIDEO,
+        .cam_width   = 1920,
+        .cam_height  = 1080,
+    };
+    uint64_t raw1 = vcam_pack_diag1(&in1);
+    vcam_diag1_t out1 = vcam_unpack_diag1(raw1);
+    assert(out1.hook_state == VCAM_HOOK_INSTALLED);
+    assert(out1.attempts == 61);
+    assert(out1.enabled == true);
+    assert(out1.shm_mapped == true);
+    assert(out1.frame_fresh == false);
+    assert(out1.last_errno == 13);
+    assert(out1.media_state == VCAM_MEDIA_ACTIVE_VIDEO);
+    assert(out1.cam_width == 1920);
+    assert(out1.cam_height == 1080);
+
+    vcam_diag2_t in2 = {
+        .all_samples   = 0x200000u,
+        .video_samples = 123456u,
+        .rendered_ok   = 123450u,
+        .render_errors = 99u,
+    };
+    vcam_diag2_t out2 = vcam_unpack_diag2(vcam_pack_diag2(&in2));
+    assert(out2.all_samples == 0xFFFFFu);
+    assert(out2.video_samples == 123456u);
+    assert(out2.rendered_ok == 123450u);
+    assert(out2.render_errors == 0xFu);
+}
+
+static void test_pts_vfr_selector(void) {
+    const double pts[5] = { 0.00, 0.03, 0.11, 0.45, 0.80 };
+    assert(vcam_pts_select_index(pts, 5, 1.0, 0.00, true) == 0);
+    assert(vcam_pts_select_index(pts, 5, 1.0, 0.029, true) == 0);
+    assert(vcam_pts_select_index(pts, 5, 1.0, 0.03, true) == 1);
+    assert(vcam_pts_select_index(pts, 5, 1.0, 0.30, true) == 2);
+    assert(vcam_pts_select_index(pts, 5, 1.0, 0.99, true) == 4);
+    assert(vcam_pts_select_index(pts, 5, 1.0, 2.12, true) == 2);
+    assert(vcam_pts_select_index(pts, 5, 1.0, 9.50, false) == 4);
+}
+
+static void test_nv12_and_p010_seqlock_arena(void) {
+    assert(vcam_u8_to_p010(0x00) == 0x0000u);
+    assert(vcam_u8_to_p010(0xFF) == 0xFFC0u);
+    assert(vcam_u8_to_p010(0x80) == 0x8080u);
+
+    vcam_shm_arena_t *arena = (vcam_shm_arena_t *)calloc(1, sizeof(vcam_shm_arena_t));
+    assert(arena != NULL);
+    arena->magic = VCAM_SHM_MAGIC;
+
+    vcam_shm_slot_t *slot = &arena->slots[1];
+    slot->width = 4;
+    slot->height = 4;
+    slot->y_stride = 4;
+    slot->uv_stride = 4;
+    memset(slot->y_plane, 0xFF, 16);
+    memset(slot->uv_plane, 0x80, 8);
+
+    /* Odd seq (writer in progress) must be rejected for both 8-bit & 10-bit */
+    atomic_store_explicit(&slot->seq, 1ULL, memory_order_release);
+    atomic_store_explicit(&arena->active_slot, 1u, memory_order_release);
+
+    uint8_t dst_y[16] = {0};
+    uint8_t dst_uv[8] = {0};
+    uint16_t p010_y[16] = {0};
+    uint16_t p010_uv[8] = {0};
+    assert(vcam_shm_copy_nv12_to_planes(arena, dst_y, 4, dst_uv, 4, 4, 4) == false);
+    assert(vcam_shm_copy_nv12_to_p010_planes(arena, (uint8_t *)p010_y, 8, (uint8_t *)p010_uv, 8, 4, 4) == false);
+
+    /* Even seq (writer finished) must copy cleanly */
+    atomic_store_explicit(&slot->seq, 2ULL, memory_order_release);
+    assert(vcam_shm_copy_nv12_to_planes(arena, dst_y, 4, dst_uv, 4, 4, 4) == true);
+    assert(dst_y[0] == 0xFF && dst_y[15] == 0xFF);
+    assert(dst_uv[0] == 0x80 && dst_uv[7] == 0x80);
+
+    assert(vcam_shm_copy_nv12_to_p010_planes(arena, (uint8_t *)p010_y, 8, (uint8_t *)p010_uv, 8, 4, 4) == true);
+    assert(p010_y[0] == 0xFFC0u && p010_y[15] == 0xFFC0u);
+    assert(p010_uv[0] == 0x8080u && p010_uv[7] == 0x8080u);
+
+    /* Invalid strides & unaligned P010 strides must be rejected safely */
+    assert(vcam_shm_copy_nv12_to_planes(arena, dst_y, 2, dst_uv, 4, 4, 4) == false);
+    assert(vcam_shm_copy_nv12_to_planes(arena, dst_y, 4, dst_uv, 2, 4, 4) == false);
+    assert(vcam_shm_copy_nv12_to_p010_planes(arena, (uint8_t *)p010_y, 6, (uint8_t *)p010_uv, 8, 4, 4) == false);
+    assert(vcam_shm_copy_nv12_to_p010_planes(arena, (uint8_t *)p010_y, 9, (uint8_t *)p010_uv, 8, 4, 4) == false);
+
+    /* Dimension transition fallback (4x4 -> 6x6 nearest-neighbor) for both 8-bit & 10-bit */
+    uint8_t scaled_y[36] = {0};
+    uint8_t scaled_uv[18] = {0};
+    uint16_t scaled_p010_y[36] = {0};
+    uint16_t scaled_p010_uv[18] = {0};
+    assert(vcam_shm_copy_nv12_to_planes(arena, scaled_y, 6, scaled_uv, 6, 6, 6) == true);
+    assert(scaled_y[0] == 0xFF && scaled_y[35] == 0xFF);
+    assert(scaled_uv[0] == 0x80 && scaled_uv[17] == 0x80);
+
+    assert(vcam_shm_copy_nv12_to_p010_planes(arena, (uint8_t *)scaled_p010_y, 12, (uint8_t *)scaled_p010_uv, 12, 6, 6) == true);
+    assert(scaled_p010_y[0] == 0xFFC0u && scaled_p010_y[35] == 0xFFC0u);
+    assert(scaled_p010_uv[0] == 0x8080u && scaled_p010_uv[17] == 0x8080u);
+
+    free(arena);
+}
+
+static void test_monotonic_heartbeat(void) {
+    assert(vcam_heartbeat_is_fresh(0, 1000, 3000) == false);
+    assert(vcam_heartbeat_is_fresh(1000, 1000, 3000) == true);
+    assert(vcam_heartbeat_is_fresh(1000, 4000, 3000) == true);
+    assert(vcam_heartbeat_is_fresh(1000, 4001, 3000) == false);
+    assert(vcam_heartbeat_is_fresh(5000, 4000, 3000) == false);
+}
+
+int main(void) {
+    test_diag_bit_packing();
+    test_pts_vfr_selector();
+    test_nv12_and_p010_seqlock_arena();
+    test_monotonic_heartbeat();
+    puts("All VCam ABI, VFR PTS, NV12/P010 seqlock, and heartbeat tests passed.");
+    return 0;
+}
