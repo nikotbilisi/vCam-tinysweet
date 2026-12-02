@@ -10,12 +10,17 @@
 #import <fcntl.h>
 #import <math.h>
 #import <notify.h>
+#import <signal.h>
+#import <spawn.h>
 #import <stdlib.h>
 #import <sys/stat.h>
+#import <sys/wait.h>
 #import <time.h>
 #import <unistd.h>
 
 #include "vcam_abi.h"
+
+extern char **environ;
 
 static uint64_t vcam_app_monotonic_ms(void) {
     struct timespec ts;
@@ -24,18 +29,37 @@ static uint64_t vcam_app_monotonic_ms(void) {
 }
 
 /* Dynamic jbroot resolution without libroothide: walk 2 parents up from Applications/VCam.app */
-static NSString *vcam_app_run_dir(void) {
+static NSString *vcam_app_jb_root(void) {
     NSString *bundlePath = NSBundle.mainBundle.bundlePath ?: @"";
     NSString *jbRoot = [[bundlePath stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
     if (jbRoot.length > 1) {
-        NSString *candidate = [jbRoot stringByAppendingPathComponent:@"var/run/vcamd"];
         NSString *daemonBin = [jbRoot stringByAppendingPathComponent:@"usr/libexec/vcamd"];
+        NSString *runCand = [jbRoot stringByAppendingPathComponent:@"var/run/vcamd"];
         if ([[NSFileManager defaultManager] fileExistsAtPath:daemonBin] ||
-            [[NSFileManager defaultManager] fileExistsAtPath:candidate]) {
-            return candidate;
+            [[NSFileManager defaultManager] fileExistsAtPath:runCand]) {
+            return jbRoot;
         }
     }
-    return @"/var/jb/var/run/vcamd";
+    return @"/var/jb";
+}
+
+static NSString *vcam_app_run_dir(void) {
+    return [vcam_app_jb_root() stringByAppendingPathComponent:@"var/run/vcamd"];
+}
+
+static NSString *vcam_find_ffmpeg_path(void) {
+    NSString *jbRoot = vcam_app_jb_root();
+    NSArray<NSString *> *candidates = @[
+        [jbRoot stringByAppendingPathComponent:@"usr/bin/ffmpeg"],
+        @"/var/jb/usr/bin/ffmpeg",
+        @"/usr/bin/ffmpeg"
+    ];
+    for (NSString *cand in candidates) {
+        if (access(cand.fileSystemRepresentation, X_OK) == 0) {
+            return cand;
+        }
+    }
+    return nil;
 }
 
 static NSString *vcam_hook_state_label(uint8_t state) {
@@ -61,6 +85,18 @@ static NSString *vcam_media_state_label(uint8_t state) {
     }
 }
 
+static NSString *vcam_describe_error(NSError *err) {
+    if (!err) return @"unknown";
+    NSError *under = err.userInfo[NSUnderlyingErrorKey];
+    if ([under isKindOfClass:[NSError class]]) {
+        return [NSString stringWithFormat:@"%@(%ld): %@ [%@:%ld]",
+                err.domain, (long)err.code, err.localizedDescription ?: @"",
+                under.domain, (long)under.code];
+    }
+    return [NSString stringWithFormat:@"%@(%ld): %@",
+            err.domain, (long)err.code, err.localizedDescription ?: @""];
+}
+
 static int vcam_rotation_deg_from_transform(CGAffineTransform t) {
     const double kPi = 3.14159265358979323846;
     double rad = atan2(t.b, t.a);
@@ -77,6 +113,22 @@ static bool vcam_write_all(int fd, const void *buf, size_t len) {
     size_t rem = len;
     while (rem > 0) {
         ssize_t n = write(fd, p, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += (size_t)n;
+        rem -= (size_t)n;
+    }
+    return true;
+}
+
+static bool vcam_read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t n = read(fd, p, rem);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -229,7 +281,6 @@ static BOOL vcam_finalize_vcm_and_config(NSString *runDir,
         return NO;
     }
 
-    /* Clean up stale legacy selected.* files (e.g. selected.mov / selected.heic) */
     for (NSString *entry in ([fm contentsOfDirectoryAtPath:runDir error:nil] ?: @[])) {
         if ([entry hasPrefix:@"selected."] && ![entry isEqualToString:@"selected.vcm"]) {
             [fm removeItemAtPath:[runDir stringByAppendingPathComponent:entry] error:nil];
@@ -263,37 +314,14 @@ static BOOL vcam_finalize_vcm_and_config(NSString *runDir,
     return YES;
 }
 
-static BOOL vcam_write_vcm_from_uiimage(UIImage *image,
-                                        NSString *runDir,
-                                        NSString **outSummary,
-                                        UIImage **outPreview,
-                                        NSError **outErr) {
-    if (!image || image.size.width < 2.0 || image.size.height < 2.0) {
-        if (outErr) {
-            *outErr = [NSError errorWithDomain:@"VCam" code:10 userInfo:@{
-                NSLocalizedDescriptionKey: @"Selected image could not be decoded."
-            }];
-        }
-        return NO;
-    }
-
-    uint32_t srcW = (uint32_t)llround(image.size.width * image.scale);
-    uint32_t srcH = (uint32_t)llround(image.size.height * image.scale);
-    uint32_t outW = 0, outH = 0;
-    vcam_fit_even_box(srcW, srcH, 1920u, &outW, &outH);
-
-    /* Normalize orientation + Display P3/HEIC -> standard 8-bit sRGB UIImage in foreground UIKit */
-    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
-    fmt.scale = 1.0;
-    fmt.opaque = YES;
-    fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
-    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(outW, outH) format:fmt];
-    UIImage *normalized = [renderer imageWithActions:^(UIGraphicsImageRendererContext *rctx) {
-        (void)rctx;
-        [image drawInRect:CGRectMake(0.0, 0.0, (CGFloat)outW, (CGFloat)outH)];
-    }];
-
-    CGImageRef cgImg = normalized.CGImage;
+/* Must be invoked after normalizing UIImage orientation to 8-bit sRGB on the main thread */
+static BOOL vcam_write_vcm_from_normalized_cgimage(CGImageRef cgImg,
+                                                   uint32_t outW,
+                                                   uint32_t outH,
+                                                   NSString *runDir,
+                                                   NSString **outSummary,
+                                                   UIImage **outPreview,
+                                                   NSError **outErr) {
     size_t frameBytes = (size_t)outW * (size_t)outH + (size_t)outW * (size_t)(outH / 2u);
     uint8_t *nv12 = (uint8_t *)malloc(frameBytes);
     if (!cgImg || !nv12) {
@@ -375,6 +403,93 @@ static BOOL vcam_write_vcm_from_uiimage(UIImage *image,
     return YES;
 }
 
+/* Pure CPU NEON fallback via RootHide/Procursus ffmpeg if native Apple decoders fail */
+static uint32_t vcam_decode_video_with_ffmpeg(NSString *ffmpegBin,
+                                              NSString *videoPath,
+                                              int outFd,
+                                              uint32_t outW,
+                                              uint32_t outH,
+                                              double targetFps,
+                                              uint32_t maxFrames,
+                                              uint8_t *nv12Frame,
+                                              size_t frameBytes,
+                                              uint64_t *ptsTable,
+                                              uint64_t *outLastPtsNs,
+                                              UIImage **outPreview,
+                                              void (^progressBlock)(NSString *status)) {
+    if (!ffmpegBin || !videoPath || outFd < 0) return 0u;
+
+    /* RootHide Procursus binaries run in vroot: real rootfs paths require /rootfs prefix */
+    NSString *jbRoot = vcam_app_jb_root();
+    NSString *ffInputPath = videoPath;
+    if ([jbRoot containsString:@".jbroot-"]) {
+        if ([videoPath hasPrefix:jbRoot]) {
+            ffInputPath = [videoPath substringFromIndex:jbRoot.length];
+        } else if (![videoPath hasPrefix:@"/rootfs/"]) {
+            ffInputPath = [@"/rootfs" stringByAppendingString:videoPath];
+        }
+    }
+
+    int pfd[2];
+    if (pipe(pfd) != 0) return 0u;
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addclose(&actions, pfd[0]);
+    posix_spawn_file_actions_addclose(&actions, pfd[1]);
+
+    NSString *vfStr = [NSString stringWithFormat:@"fps=%.2f,scale=%u:%u:flags=bilinear", targetFps, outW, outH];
+    NSString *vframesStr = [NSString stringWithFormat:@"%u", maxFrames];
+    char *argv[] = {
+        (char *)ffmpegBin.fileSystemRepresentation,
+        (char *)"-nostdin",
+        (char *)"-v", (char *)"error",
+        (char *)"-i", (char *)ffInputPath.fileSystemRepresentation,
+        (char *)"-vf", (char *)vfStr.UTF8String,
+        (char *)"-frames:v", (char *)vframesStr.UTF8String,
+        (char *)"-f", (char *)"rawvideo",
+        (char *)"-pix_fmt", (char *)"nv12",
+        (char *)"-",
+        NULL
+    };
+
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, ffmpegBin.fileSystemRepresentation, &actions, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pfd[1]);
+    if (rc != 0) {
+        close(pfd[0]);
+        return 0u;
+    }
+
+    uint32_t written = 0u;
+    uint64_t stepNs = (uint64_t)(1e9 / fmax(targetFps, 1.0));
+    while (written < maxFrames) {
+        if (!vcam_read_exact(pfd[0], nv12Frame, frameBytes)) break;
+        if (!vcam_write_all(outFd, nv12Frame, frameBytes)) break;
+        uint64_t pns = (uint64_t)written * stepNs;
+        ptsTable[written] = pns;
+        if (outLastPtsNs) *outLastPtsNs = pns;
+        if (outPreview && !(*outPreview)) {
+            *outPreview = vcam_make_preview_from_nv12(nv12Frame, outW, outH);
+        }
+        written++;
+        if (progressBlock && (written == 1u || (written % 15u) == 0u)) {
+            progressBlock([NSString stringWithFormat:@"FFmpeg decode: %u frames...", written]);
+        }
+    }
+
+    close(pfd[0]);
+    if (written >= maxFrames) {
+        kill(pid, SIGTERM);
+    }
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    return written;
+}
+
 static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
                                       NSString *runDir,
                                       void (^progressBlock)(NSString *status),
@@ -401,7 +516,6 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     double durSec = CMTimeGetSeconds(asset.duration);
     if (!(durSec > 0.0) || isnan(durSec) || isinf(durSec)) durSec = 5.0;
 
-    /* Choose highest resolution/FPS fitting inside a 192 MB disk budget & <= 900 frames */
     const uint64_t kMaxBytes = 192ULL * 1024ULL * 1024ULL;
     const uint32_t kMaxFrames = 900u;
     const uint32_t candSides[6] = { 1280u, 960u, 960u, 768u, 640u, 480u };
@@ -470,7 +584,7 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     UIImage *firstPreview = nil;
     NSMutableArray<NSString *> *attemptErrors = [NSMutableArray array];
 
-    /* Attempt 1: fast AVAssetReader -> 420f NV12 (hardware accelerated in foreground VCam.app) */
+    /* Attempt 1: native AVAssetReader -> 420f NV12 (hardware accelerated) */
     {
         NSError *rErr = nil;
         AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&rErr];
@@ -529,19 +643,20 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
                         CFRelease(sample);
                     }
                 }
-                if (writtenFrames == 0u && reader.error) {
-                    [attemptErrors addObject:[NSString stringWithFormat:@"Reader420f: %@", reader.error.localizedDescription]];
+                if (writtenFrames == 0u) {
+                    [attemptErrors addObject:[NSString stringWithFormat:@"Reader420f(st=%ld): %@",
+                                              (long)reader.status, vcam_describe_error(reader.error)]];
                 }
                 [reader cancelReading];
-            } else if (reader.error) {
-                [attemptErrors addObject:[NSString stringWithFormat:@"Start420f: %@", reader.error.localizedDescription]];
+            } else {
+                [attemptErrors addObject:[NSString stringWithFormat:@"Start420f: %@", vcam_describe_error(reader.error)]];
             }
-        } else if (rErr) {
-            [attemptErrors addObject:[NSString stringWithFormat:@"Init420f: %@", rErr.localizedDescription]];
+        } else {
+            [attemptErrors addObject:[NSString stringWithFormat:@"Init420f: %@", vcam_describe_error(rErr)]];
         }
     }
 
-    /* Attempt 2 (fallback if 420f reader produced 0 frames): AVAssetImageGenerator -> CGImage -> NV12 */
+    /* Attempt 2: AVAssetImageGenerator fallback */
     if (writtenFrames == 0u) {
         lseek(fd, (off_t)sizeof(vcam_vcm_header_t), SEEK_SET);
         AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
@@ -578,10 +693,31 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
                         }
                     }
                     CGImageRelease(cg);
-                } else if (gErr && attemptErrors.count < 3) {
-                    [attemptErrors addObject:[NSString stringWithFormat:@"ImgGen: %@", gErr.localizedDescription]];
+                } else {
+                    if (gErr && attemptErrors.count < 3) {
+                        [attemptErrors addObject:[NSString stringWithFormat:@"ImgGen: %@", vcam_describe_error(gErr)]];
+                    }
+                    if (i >= 2u && writtenFrames == 0u) break;
                 }
             }
+        }
+    }
+
+    /* Attempt 3: Pure NEON CPU ffmpeg fallback (zero VideoToolbox/mediaserverd dependency) */
+    if (writtenFrames == 0u) {
+        NSString *ffmpegBin = vcam_find_ffmpeg_path();
+        if (ffmpegBin) {
+            lseek(fd, (off_t)sizeof(vcam_vcm_header_t), SEEK_SET);
+            if (progressBlock) progressBlock(@"Decoding with FFmpeg (CPU)...");
+            writtenFrames = vcam_decode_video_with_ffmpeg(
+                ffmpegBin, videoURL.path, fd, outW, outH, targetFps, maxFrames,
+                nv12Frame, frameBytes, ptsTable, &lastPtsNs, &firstPreview, progressBlock
+            );
+            if (writtenFrames == 0u) {
+                [attemptErrors addObject:@"FFmpeg: 0 frames produced"];
+            }
+        } else {
+            [attemptErrors addObject:@"FFmpeg not installed (tip: sudo apt install -y ffmpeg)"];
         }
     }
 
@@ -593,7 +729,7 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
         free(ptsTable);
         if (outErr) {
             NSString *detail = attemptErrors.count
-                ? [attemptErrors componentsJoinedByString:@" | "]
+                ? [attemptErrors componentsJoinedByString:@"\n"]
                 : @"0 video frames could be decoded.";
             *outErr = [NSError errorWithDomain:@"VCam" code:22 userInfo:@{
                 NSLocalizedDescriptionKey: detail
@@ -814,7 +950,6 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     [cardStack addArrangedSubview:self.rotationControl];
     [stack addArrangedSubview:card];
 
-    /* Live decoded preview confirms frames are non-black before opening Camera */
     self.previewImageView = [[UIImageView alloc] init];
     self.previewImageView.translatesAutoresizingMaskIntoConstraints = NO;
     self.previewImageView.contentMode = UIViewContentModeScaleAspectFit;
@@ -941,7 +1076,8 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     if (self.isImporting) return;
     PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
     config.selectionLimit = 1;
-    config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
+    /* Compatible mode instructs PhotosUIService to deliver standard JPEG/H.264 instead of raw HEIC */
+    config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCompatible;
     config.filter = [PHPickerFilter anyFilterMatchingSubfilters:@[
         PHPickerFilter.imagesFilter,
         PHPickerFilter.videosFilter
@@ -1003,6 +1139,14 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
 }
 
 - (void)startPhotoImportWithImage:(UIImage *)img {
+    if (!img || img.size.width < 2.0 || img.size.height < 2.0) {
+        NSError *err = [NSError errorWithDomain:@"VCam" code:10 userInfo:@{
+            NSLocalizedDescriptionKey: @"Selected image could not be decoded."
+        }];
+        [self completeImportOK:NO summary:nil preview:nil error:err];
+        return;
+    }
+
     NSString *runDir = vcam_app_run_dir();
     [[NSFileManager defaultManager] createDirectoryAtPath:runDir
                               withIntermediateDirectories:YES
@@ -1011,12 +1155,29 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     chmod(runDir.fileSystemRepresentation, 0755);
 
     [self setImportBusy:YES message:@"Encoding photo to NV12..."];
+
+    /* Normalize EXIF orientation + Display P3 -> 8-bit sRGB on main UIKit thread */
+    uint32_t srcW = (uint32_t)llround(img.size.width * img.scale);
+    uint32_t srcH = (uint32_t)llround(img.size.height * img.scale);
+    uint32_t outW = 0, outH = 0;
+    vcam_fit_even_box(srcW, srcH, 1920u, &outW, &outH);
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(outW, outH) format:fmt];
+    UIImage *normalized = [renderer imageWithActions:^(UIGraphicsImageRendererContext *rctx) {
+        (void)rctx;
+        [img drawInRect:CGRectMake(0.0, 0.0, (CGFloat)outW, (CGFloat)outH)];
+    }];
+
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *summary = nil;
         UIImage *preview = nil;
         NSError *err = nil;
-        BOOL ok = vcam_write_vcm_from_uiimage(img, runDir, &summary, &preview, &err);
+        BOOL ok = vcam_write_vcm_from_normalized_cgimage(normalized.CGImage, outW, outH, runDir, &summary, &preview, &err);
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf) {
@@ -1028,6 +1189,12 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
 
 - (void)startVideoImportFromCopiedPath:(NSString *)tempVideoPath {
     NSString *runDir = vcam_app_run_dir();
+    [[NSFileManager defaultManager] createDirectoryAtPath:runDir
+                              withIntermediateDirectories:YES
+                                               attributes:@{NSFilePosixPermissions: @0755}
+                                                    error:nil];
+    chmod(runDir.fileSystemRepresentation, 0755);
+
     [self setImportBusy:YES message:@"Decoding video frames (0%)..."];
     UIBackgroundTaskIdentifier bgTask = [[UIApplication sharedApplication] beginBackgroundTaskWithExpirationHandler:nil];
 
@@ -1074,18 +1241,12 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
         [self setImportBusy:YES message:@"Copying video from Photos..."];
         [provider loadFileRepresentationForTypeIdentifier:UTTypeMovie.identifier completionHandler:^(NSURL *url, NSError *loadErr) {
-            NSString *runDir = vcam_app_run_dir();
-            [[NSFileManager defaultManager] createDirectoryAtPath:runDir
-                                      withIntermediateDirectories:YES
-                                                       attributes:@{NSFilePosixPermissions: @0755}
-                                                            error:nil];
-            chmod(runDir.fileSystemRepresentation, 0755);
-
             NSError *copyErr = loadErr;
             NSString *tmpVideo = nil;
             if (url && !loadErr) {
+                /* Stage inside app container NSTemporaryDirectory() so mediaserverd/VideoToolbox can read it */
                 NSString *ext = url.pathExtension.lowercaseString.length ? url.pathExtension.lowercaseString : @"mov";
-                tmpVideo = [runDir stringByAppendingPathComponent:[NSString stringWithFormat:@".import_src.%@", ext]];
+                tmpVideo = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"vcam_import.%@", ext]];
                 [[NSFileManager defaultManager] removeItemAtPath:tmpVideo error:nil];
                 if (![[NSFileManager defaultManager] copyItemAtURL:url toURL:[NSURL fileURLWithPath:tmpVideo] error:&copyErr]) {
                     tmpVideo = nil;
@@ -1104,39 +1265,32 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
         return;
     }
 
-    /* Photos: prefer PhotosUIService-decoded UIImage so HEIC/ProRAW/LivePhoto never hit daemon codecs */
-    if ([provider canLoadObjectOfClass:[UIImage class]]) {
-        [self setImportBusy:YES message:@"Loading photo from Photos..."];
-        [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> obj, NSError *loadErr) {
-            UIImage *img = [obj isKindOfClass:[UIImage class]] ? (UIImage *)obj : nil;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                if (img) {
-                    [strongSelf startPhotoImportWithImage:img];
-                } else {
-                    [strongSelf completeImportOK:NO summary:nil preview:nil error:loadErr];
-                }
-            });
-        }];
-        return;
+    /* Photos: prefer Compatible JPEG/PNG bytes via loadDataRepresentation (avoids iOS 16-18 loadObject HEIC bugs) */
+    NSString *photoTypeId = nil;
+    if ([provider hasItemConformingToTypeIdentifier:UTTypeJPEG.identifier]) {
+        photoTypeId = UTTypeJPEG.identifier;
+    } else if ([provider hasItemConformingToTypeIdentifier:UTTypePNG.identifier]) {
+        photoTypeId = UTTypePNG.identifier;
+    } else if ([provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
+        photoTypeId = UTTypeImage.identifier;
+    } else {
+        photoTypeId = provider.registeredTypeIdentifiers.firstObject;
     }
+    if (!photoTypeId) return;
 
-    if ([provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
-        [self setImportBusy:YES message:@"Loading image file..."];
-        [provider loadFileRepresentationForTypeIdentifier:UTTypeImage.identifier completionHandler:^(NSURL *url, NSError *loadErr) {
-            UIImage *img = (url && !loadErr) ? [UIImage imageWithContentsOfFile:url.path] : nil;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (!strongSelf) return;
-                if (img) {
-                    [strongSelf startPhotoImportWithImage:img];
-                } else {
-                    [strongSelf completeImportOK:NO summary:nil preview:nil error:loadErr];
-                }
-            });
-        }];
-    }
+    [self setImportBusy:YES message:@"Loading photo from Photos..."];
+    [provider loadDataRepresentationForTypeIdentifier:photoTypeId completionHandler:^(NSData *data, NSError *loadErr) {
+        UIImage *img = (data.length > 0 && !loadErr) ? [UIImage imageWithData:data] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (img) {
+                [strongSelf startPhotoImportWithImage:img];
+            } else {
+                [strongSelf completeImportOK:NO summary:nil preview:nil error:loadErr];
+            }
+        });
+    }];
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
@@ -1147,13 +1301,7 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     BOOL scoped = [sourceURL startAccessingSecurityScopedResource];
     NSString *ext = sourceURL.pathExtension.lowercaseString;
     if ([@[@"mp4", @"mov", @"m4v"] containsObject:ext]) {
-        NSString *runDir = vcam_app_run_dir();
-        [[NSFileManager defaultManager] createDirectoryAtPath:runDir
-                                  withIntermediateDirectories:YES
-                                                   attributes:@{NSFilePosixPermissions: @0755}
-                                                        error:nil];
-        chmod(runDir.fileSystemRepresentation, 0755);
-        NSString *tmpVideo = [runDir stringByAppendingPathComponent:[NSString stringWithFormat:@".import_src.%@", ext]];
+        NSString *tmpVideo = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"vcam_import.%@", ext]];
         [[NSFileManager defaultManager] removeItemAtPath:tmpVideo error:nil];
         NSError *copyErr = nil;
         BOOL copied = [[NSFileManager defaultManager] copyItemAtURL:sourceURL toURL:[NSURL fileURLWithPath:tmpVideo] error:&copyErr];
@@ -1164,8 +1312,9 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
             [self completeImportOK:NO summary:nil preview:nil error:copyErr];
         }
     } else {
-        UIImage *img = [UIImage imageWithContentsOfFile:sourceURL.path];
+        NSData *data = [NSData dataWithContentsOfURL:sourceURL];
         if (scoped) [sourceURL stopAccessingSecurityScopedResource];
+        UIImage *img = data.length > 0 ? [UIImage imageWithData:data] : nil;
         if (img) {
             [self startPhotoImportWithImage:img];
         } else {

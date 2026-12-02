@@ -97,18 +97,29 @@ jobs:
           assert daemon_plist.get("Label") == "com.tinysweet.vcamd"
           assert daemon_plist.get("ProgramArguments") == ["/usr/libexec/vcamd"]
 
-          required_ent_keys = (
+          daemon_ent_keys = (
               "platform-application",
               "com.apple.private.security.no-sandbox",
               "com.apple.private.security.storage.AppBundles",
               "com.apple.private.security.storage.AppDataContainers",
+              "com.apple.private.memorystatus",
           )
-          for k in required_ent_keys:
+          for k in daemon_ent_keys:
               assert daemon_ent.get(k) is True, f"daemon/entitlements.plist missing {k}"
-              assert app_ent.get(k) is True, f"app/entitlements.plist missing {k}"
-          assert daemon_ent.get("com.apple.private.memorystatus") is True, (
-              "daemon/entitlements.plist missing com.apple.private.memorystatus (6 MB Jetsam cap)"
+
+          app_bool_keys = (
+              "platform-application",
+              "com.apple.private.security.storage.AppBundles",
+              "com.apple.private.security.storage.AppDataContainers",
           )
+          for k in app_bool_keys:
+              assert app_ent.get(k) is True, f"app/entitlements.plist missing {k}"
+          assert "com.apple.private.security.no-sandbox" not in app_ent, (
+              "VCam.app must use sandbox file/IOKit exceptions instead of no-sandbox so VideoToolbox/ImageIO work on iOS 16-18"
+          )
+          assert app_ent.get("application-identifier") == "com.tinysweet.vcamapp"
+          assert "/" in (app_ent.get("com.apple.security.exception.files.absolute-path.read-write") or [])
+          assert "IOSurfaceRootUserClient" in (app_ent.get("com.apple.security.iokit-user-client-class") or [])
 
           # Permanent regression guard: headless daemon must NEVER link or use CoreImage/CIContext
           vcamd_src = open("daemon/vcamd.m", "r", encoding="utf-8").read()
@@ -379,16 +390,20 @@ jobs:
           vcamd_fat = check_required_slices(vcamd_bin, required_slices)
           app_fat = check_required_slices(vcam_app_bin, required_slices)
 
-          req_ent_keys = (
+          daemon_ent_keys = (
               "platform-application",
               "com.apple.private.security.no-sandbox",
               "com.apple.private.security.storage.AppBundles",
               "com.apple.private.security.storage.AppDataContainers",
+              "com.apple.private.memorystatus",
           )
-          check_embedded_entitlements(
-              vcamd_bin, vcamd_fat, required_slices, req_ent_keys + ("com.apple.private.memorystatus",)
+          app_ent_keys = (
+              "platform-application",
+              "com.apple.private.security.storage.AppBundles",
+              "com.apple.private.security.storage.AppDataContainers",
           )
-          check_embedded_entitlements(vcam_app_bin, app_fat, required_slices, req_ent_keys)
+          check_embedded_entitlements(vcamd_bin, vcamd_fat, required_slices, daemon_ent_keys)
+          check_embedded_entitlements(vcam_app_bin, app_fat, required_slices, app_ent_keys)
 
           vcamd_otool = subprocess.check_output(["otool", "-L", vcamd_bin], text=True)
           for forbidden_daemon in (
