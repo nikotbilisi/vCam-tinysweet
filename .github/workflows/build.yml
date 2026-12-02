@@ -30,6 +30,9 @@ env:
   THEOS_REPO: "https://github.com/roothide/theos.git"
   # Verified roothide/theos master HEAD commit SHA
   THEOS_COMMIT: "958fea4f779943505b15b93c88bb4db8d97b346d"
+  # Pinned LLVM 19.0.0 + cctools 1030 + ld64 956 + Procursus ldid toolchain for ubuntu-24.04
+  TOOLCHAIN_REPO: "L1ghtmann/llvm-project"
+  TOOLCHAIN_TAG: "main-update_3-eabca92"
   STRICT_CFLAGS: "-Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations"
 
 jobs:
@@ -161,13 +164,13 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 2. Build RootHide (arm64e) and Rootless (arm64 + arm64e) packages in parallel
-  #    on Apple Silicon (macos-26) with content-addressed Theos & SDK cache
+  #    on instant ubuntu-24.04 runners using pinned LLVM 19 iOS cross-toolchain
   # ---------------------------------------------------------------------------
   build:
     name: Build ${{ matrix.scheme }} DEB
     needs: lint-and-test
-    runs-on: macos-26
-    timeout-minutes: 25
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -197,30 +200,22 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Cache Homebrew bottles
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/Library/Caches/Homebrew
-          key: brew-macos26-ldid-dpkg-make-v1
-
-      - name: Install build tools (ldid, dpkg, gnu-make)
+      - name: Install Linux build prerequisites
         shell: bash
         run: |
           set -euo pipefail
-          export HOMEBREW_NO_AUTO_UPDATE=1
-          export HOMEBREW_NO_INSTALL_CLEANUP=1
-          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
-          brew install ldid dpkg make
-          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            fakeroot rsync perl libxml2 libtinfo6 dpkg-dev xz-utils
 
-      - name: Cache pinned RootHide Theos & verified iPhoneOS SDK
+      - name: Cache pinned RootHide Theos, LLVM 19 iOS Toolchain & verified SDK
         id: cache-theos
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/theos
-          key: theos-${{ env.THEOS_COMMIT }}-sdk-${{ env.SDK_VERSION }}-${{ env.SDK_RELEASE_TAG }}-${{ env.SDK_SHA256 }}
+          key: theos-linux-${{ env.THEOS_COMMIT }}-tc-${{ env.TOOLCHAIN_TAG }}-sdk-${{ env.SDK_VERSION }}-${{ env.SDK_SHA256 }}
 
-      - name: Setup pinned RootHide Theos & verified iPhoneOS ${{ env.SDK_VERSION }} SDK
+      - name: Setup pinned RootHide Theos, LLVM 19 iOS Toolchain & verified iPhoneOS ${{ env.SDK_VERSION }} SDK
         if: steps.cache-theos.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -233,13 +228,28 @@ jobs:
           test "$(git -C "$HOME/theos" rev-parse HEAD)" = "${THEOS_COMMIT}"
           git -C "$HOME/theos" submodule update --init --recursive --depth 1
 
-          mkdir -p "$HOME/theos/sdks"
+          mkdir -p "$HOME/theos/toolchain" "$HOME/theos/sdks"
+          TC_ARCHIVE="/tmp/iOSToolchain-x86_64.tar.xz"
+          curl -fL "https://github.com/${TOOLCHAIN_REPO}/releases/download/${TOOLCHAIN_TAG}/iOSToolchain-x86_64.tar.xz" \
+            -o "$TC_ARCHIVE"
+          tar -xf "$TC_ARCHIVE" -C "$HOME/theos/toolchain"
+          rm -f "$TC_ARCHIVE"
+          test -x "$HOME/theos/toolchain/linux/iphone/bin/clang"
+
           SDK_ARCHIVE="/tmp/sdk-${SDK_VERSION}.tar.xz"
           curl -fL "https://github.com/theos/sdks/releases/download/${SDK_RELEASE_TAG}/iPhoneOS${SDK_VERSION}.sdk.tar.xz" \
             -o "$SDK_ARCHIVE"
-          echo "${SDK_SHA256}  ${SDK_ARCHIVE}" | shasum -a 256 -c -
+          echo "${SDK_SHA256}  ${SDK_ARCHIVE}" | sha256sum -c -
           tar -xf "$SDK_ARCHIVE" -C "$HOME/theos/sdks"
+          rm -f "$SDK_ARCHIVE"
           test -d "$HOME/theos/sdks/iPhoneOS${SDK_VERSION}.sdk"
+
+      - name: Expose iOS cross-toolchain bin on PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$HOME/theos/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
+          ls -la "$HOME/theos/toolchain/linux/iphone/bin" | head -n 40
 
       - name: Build ${{ matrix.scheme }} DEB with strict -Werror flags
         shell: bash
@@ -256,12 +266,12 @@ jobs:
             ARCHS="${{ matrix.archs }}" \
             ADDITIONAL_CFLAGS="${STRICT_CFLAGS}" \
             ADDITIONAL_OBJCFLAGS="${STRICT_CFLAGS}" \
-            -j"$(sysctl -n hw.ncpu)"
+            -j"$(nproc)"
 
           DEB_SRC=$(find packages -maxdepth 1 -name '*.deb' | sort | head -n 1)
           test -f "$DEB_SRC"
           cp "$DEB_SRC" "dist/${{ matrix.out_name }}"
-          (cd dist && shasum -a 256 "${{ matrix.out_name }}" > "${{ matrix.out_name }}.sha256")
+          (cd dist && sha256sum "${{ matrix.out_name }}" > "${{ matrix.out_name }}.sha256")
 
       - name: Verify Mach-O slices, embedded ldid entitlements, thin-hook isolation & plists
         shell: bash
@@ -324,6 +334,17 @@ jobs:
                   sys.exit(f"{path}: missing required Mach-O slice(s): {sorted(missing)}")
               return is_fat
 
+          def find_tool(names):
+              for n in names:
+                  p = shutil.which(n)
+                  if p:
+                      return p
+              sys.exit(f"Required toolchain binary not found in PATH: {names}")
+
+          LIPO_BIN = find_tool(["lipo", "llvm-lipo", "arm64-apple-darwin14-lipo"])
+          OTOOL_BIN = find_tool(["otool", "llvm-otool", "arm64-apple-darwin14-otool"])
+          LDID_BIN = find_tool(["ldid"])
+
           def check_embedded_entitlements(path, is_fat, required_slices, required_keys):
               # Never call `lipo -thin` on a non-fat (thin 0xFEEDFACF) Mach-O binary.
               with tempfile.TemporaryDirectory() as tmpdir:
@@ -331,13 +352,13 @@ jobs:
                   if is_fat:
                       for arch_name in sorted(required_slices):
                           thin_path = os.path.join(tmpdir, f"slice_{arch_name}")
-                          subprocess.check_call(["lipo", "-thin", arch_name, path, "-output", thin_path])
+                          subprocess.check_call([LIPO_BIN, "-thin", arch_name, path, "-output", thin_path])
                           targets.append((arch_name, thin_path))
                   else:
                       targets.append((",".join(sorted(required_slices)), path))
 
                   for label, bin_path in targets:
-                      raw_ent = subprocess.check_output(["ldid", "-e", bin_path])
+                      raw_ent = subprocess.check_output([LDID_BIN, "-e", bin_path])
                       if not raw_ent.strip():
                           sys.exit(f"{path} ({label}): empty embedded entitlements from ldid -e")
                       parsed = plistlib.loads(raw_ent)
@@ -405,7 +426,7 @@ jobs:
           check_embedded_entitlements(vcamd_bin, vcamd_fat, required_slices, daemon_ent_keys)
           check_embedded_entitlements(vcam_app_bin, app_fat, required_slices, app_ent_keys)
 
-          vcamd_otool = subprocess.check_output(["otool", "-L", vcamd_bin], text=True)
+          vcamd_otool = subprocess.check_output([OTOOL_BIN, "-L", vcamd_bin], text=True)
           for forbidden_daemon in (
               "CoreImage.framework",
               "OpenGLES.framework",
@@ -419,7 +440,7 @@ jobs:
           assert not os.path.exists(os.path.join(dylib_base, "vcam_menu.dylib")), (
               "SpringBoard injection dylib should not be present!"
           )
-          otool_out = subprocess.check_output(["otool", "-L", vcam_dylib], text=True)
+          otool_out = subprocess.check_output([OTOOL_BIN, "-L", vcam_dylib], text=True)
           for forbidden in (
               "AVFoundation.framework",
               "AVFAudio.framework",
