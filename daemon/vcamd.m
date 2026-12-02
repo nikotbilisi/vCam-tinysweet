@@ -66,24 +66,6 @@ static vcam_shm_arena_t *vcamd_open_shm_arena(NSString *runDir) {
     return arena;
 }
 
-static void vcamd_read_active_camera_size(int diagCapTok, int diagMsdTok, uint32_t *outW, uint32_t *outH) {
-    uint64_t raw = 0;
-    if (diagCapTok != NOTIFY_TOKEN_INVALID && notify_get_state(diagCapTok, &raw) == NOTIFY_STATUS_OK && raw != 0) {
-        vcam_diag1_t d = vcam_unpack_diag1(raw);
-        if (d.cam_width >= 16 && d.cam_height >= 16) {
-            vcam_fit_shm_dims(d.cam_width, d.cam_height, outW, outH);
-            return;
-        }
-    }
-    if (diagMsdTok != NOTIFY_TOKEN_INVALID && notify_get_state(diagMsdTok, &raw) == NOTIFY_STATUS_OK && raw != 0) {
-        vcam_diag1_t d = vcam_unpack_diag1(raw);
-        if (d.cam_width >= 16 && d.cam_height >= 16) {
-            vcam_fit_shm_dims(d.cam_width, d.cam_height, outW, outH);
-            return;
-        }
-    }
-}
-
 static uint32_t vcamd_read_total_video_samples(int diag2CapTok, int diag2MsdTok) {
     uint32_t total = 0;
     uint64_t raw = 0;
@@ -96,16 +78,21 @@ static uint32_t vcamd_read_total_video_samples(int diag2CapTok, int diag2MsdTok)
     return total;
 }
 
+/* Publish frame strictly at its native (or 90/270-rotated native) dimensions.
+ * Never re-crop to fluctuating cameracaptured graph nodes; each node in Tweak.x
+ * performs its own aspect-preserving Fill/Fit copy without jitter. */
 static void vcamd_publish_vcm_frame(vcam_shm_arena_t *arena,
                                     const uint8_t *vcmBytes,
                                     uint32_t frameIdx,
-                                    uint32_t targetW,
-                                    uint32_t targetH,
                                     int rotDeg,
                                     bool mirrorHoriz) {
     if (!arena || !vcmBytes) return;
     const vcam_vcm_header_t *hdr = (const vcam_vcm_header_t *)(const void *)vcmBytes;
     if (frameIdx >= hdr->frame_count) frameIdx = 0;
+
+    int rot = ((rotDeg % 360) + 360) % 360;
+    uint32_t dstW = (rot == 90 || rot == 270) ? hdr->height : hdr->width;
+    uint32_t dstH = (rot == 90 || rot == 270) ? hdr->width  : hdr->height;
 
     const uint64_t *ptsTable = (const uint64_t *)(const void *)(vcmBytes + hdr->pts_offset);
     const uint8_t *frameBase = vcmBytes + sizeof(vcam_vcm_header_t) +
@@ -116,8 +103,8 @@ static void vcamd_publish_vcm_frame(vcam_shm_arena_t *arena,
 
     vcam_publish_nv12_transformed_to_shm(
         arena, srcY, (size_t)hdr->width, srcUV, (size_t)hdr->width,
-        hdr->width, hdr->height, targetW, targetH,
-        rotDeg, mirrorHoriz, ptsTable[frameIdx]
+        hdr->width, hdr->height, dstW, dstH,
+        rot, mirrorHoriz, ptsTable[frameIdx]
     );
 }
 
@@ -148,16 +135,12 @@ int main(void) {
         int ctrlTok = NOTIFY_TOKEN_INVALID;
         int reloadTok = NOTIFY_TOKEN_INVALID;
         int hbTok = NOTIFY_TOKEN_INVALID;
-        int diagCapTok = NOTIFY_TOKEN_INVALID;
-        int diagMsdTok = NOTIFY_TOKEN_INVALID;
         int diag2CapTok = NOTIFY_TOKEN_INVALID;
         int diag2MsdTok = NOTIFY_TOKEN_INVALID;
 
         notify_register_check(VCAM_NOTIFY_CONTROL, &ctrlTok);
         notify_register_check(VCAM_NOTIFY_RELOAD, &reloadTok);
         notify_register_check(VCAM_NOTIFY_DAEMON_HB, &hbTok);
-        notify_register_check(VCAM_NOTIFY_DIAG1_CAP, &diagCapTok);
-        notify_register_check(VCAM_NOTIFY_DIAG1_MSD, &diagMsdTok);
         notify_register_check(VCAM_NOTIFY_DIAG2_CAP, &diag2CapTok);
         notify_register_check(VCAM_NOTIFY_DIAG2_MSD, &diag2MsdTok);
 
@@ -171,12 +154,8 @@ int main(void) {
         __block uint64_t mediaGen = 0;
         __block uint64_t lastPubGen = 0;
         __block uint32_t lastPubFrame = UINT32_MAX;
-        __block uint32_t lastPubW = 0;
-        __block uint32_t lastPubH = 0;
         __block int lastPubRot = -1;
         __block bool lastPubMirror = false;
-        __block uint32_t targetW = 1080;
-        __block uint32_t targetH = 1920;
         __block uint64_t clipStartNs = bootNs;
         __block uint64_t pausedElapsedNs = 0;
         __block uint32_t lastSeenCamSamples = 0;
@@ -205,7 +184,6 @@ int main(void) {
             if (ctrlTok != NOTIFY_TOKEN_INVALID) notify_get_state(ctrlTok, &ctrlNow);
             bool mirrorNow = (ctrlNow & VCAM_CTRL_MIRROR_HORIZ) != 0;
             int rotNow = vcam_ctrl_rotation_deg(ctrlNow);
-            vcamd_read_active_camera_size(diagCapTok, diagMsdTok, &targetW, &targetH);
 
             NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:configPath];
             NSString *mediaFile = [cfg[@"mediaFile"] isKindOfClass:[NSString class]] ? cfg[@"mediaFile"] : @"";
@@ -251,12 +229,9 @@ int main(void) {
             vcmMapSize = fileSz;
             const vcam_vcm_header_t *hdr = (const vcam_vcm_header_t *)(const void *)vcmMap;
 
-            /* Prime frame 0 immediately so frame.shm is coherent before the first camera frame */
-            vcamd_publish_vcm_frame(arena, vcmMap, 0u, targetW, targetH, rotNow, mirrorNow);
+            vcamd_publish_vcm_frame(arena, vcmMap, 0u, rotNow, mirrorNow);
             lastPubGen = mediaGen;
             lastPubFrame = 0u;
-            lastPubW = targetW;
-            lastPubH = targetH;
             lastPubRot = rotNow;
             lastPubMirror = mirrorNow;
 
@@ -308,7 +283,6 @@ int main(void) {
 
                 bool mirror = (ctrl & VCAM_CTRL_MIRROR_HORIZ) != 0;
                 int rotDeg = vcam_ctrl_rotation_deg(ctrl);
-                vcamd_read_active_camera_size(diagCapTok, diagMsdTok, &targetW, &targetH);
 
                 const vcam_vcm_header_t *hdr = (const vcam_vcm_header_t *)(const void *)vcmMap;
                 uint32_t frameIdx = 0u;
@@ -329,9 +303,7 @@ int main(void) {
                             pausedElapsedNs = (nowNs >= clipStartNs) ? (nowNs - clipStartNs) : 0ULL;
                             videoPausedForIdle = true;
                         }
-                        /* Still republish frame if user changed rotation/mirror/camera size while idle */
-                        if (lastPubGen == mediaGen && lastPubW == targetW &&
-                            lastPubH == targetH && lastPubRot == rotDeg && lastPubMirror == mirror) {
+                        if (lastPubGen == mediaGen && lastPubRot == rotDeg && lastPubMirror == mirror) {
                             return;
                         }
                     }
@@ -342,13 +314,10 @@ int main(void) {
                 }
 
                 if (lastPubGen != mediaGen || lastPubFrame != frameIdx ||
-                    lastPubW != targetW || lastPubH != targetH ||
                     lastPubRot != rotDeg || lastPubMirror != mirror) {
-                    vcamd_publish_vcm_frame(arena, vcmMap, frameIdx, targetW, targetH, rotDeg, mirror);
+                    vcamd_publish_vcm_frame(arena, vcmMap, frameIdx, rotDeg, mirror);
                     lastPubGen = mediaGen;
                     lastPubFrame = frameIdx;
-                    lastPubW = targetW;
-                    lastPubH = targetH;
                     lastPubRot = rotDeg;
                     lastPubMirror = mirror;
                 }

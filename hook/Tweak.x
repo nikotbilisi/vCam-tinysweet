@@ -246,9 +246,13 @@ static void vcam_process_sample_buffer(id outputNode, CMSampleBufferRef sampleBu
                     size_t strideY  = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0);
                     size_t strideUV = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 1);
 
-                    bool copied = is8BitNV12
-                        ? vcam_shm_copy_nv12_to_planes(gShmArena, dstY, strideY, dstUV, strideUV, dstW, dstH)
-                        : vcam_shm_copy_nv12_to_p010_planes(gShmArena, dstY, strideY, dstUV, strideUV, dstW, dstH);
+                    bool fitLetterbox = (ctrl & VCAM_CTRL_FIT_LETTERBOX) != 0;
+                    bool copied = false;
+                    for (int attempt = 0; attempt < 3 && !copied; attempt++) {
+                        copied = is8BitNV12
+                            ? vcam_shm_copy_nv12_to_planes_ex(gShmArena, dstY, strideY, dstUV, strideUV, dstW, dstH, fitLetterbox)
+                            : vcam_shm_copy_nv12_to_p010_planes_ex(gShmArena, dstY, strideY, dstUV, strideUV, dstW, dstH, fitLetterbox);
+                    }
                     if (copied) {
                         atomic_fetch_add_explicit(&gRenderedOK, 1, memory_order_relaxed);
                     } else {

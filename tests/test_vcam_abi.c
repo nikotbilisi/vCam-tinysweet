@@ -206,6 +206,25 @@ static void test_headless_publishers(void) {
     assert(vcam_vcm_select_frame(hdr, pts, 410000000ULL) == 1u); /* wraps mod 300ms -> 110ms */
     free(vcm);
 
+    /* 5. Aspect-Fill and Aspect-Fit (letterbox) on mismatched aspect ratios (portrait 4x8 -> landscape 8x4) */
+    uint8_t p_y[32];
+    uint8_t p_uv[16];
+    memset(p_y, 200, sizeof(p_y));
+    memset(p_uv, 128, sizeof(p_uv));
+    vcam_publish_nv12_transformed_to_shm(arena, p_y, 4, p_uv, 4, 4, 8, 4, 8, 0, false, 1111ULL);
+    uint8_t land_y[32] = {0};
+    uint8_t land_uv[16] = {0};
+    uint16_t land_p010_y[32] = {0};
+    uint16_t land_p010_uv[16] = {0};
+    /* Fill: entire 8x4 frame is filled with luma 200 */
+    assert(vcam_shm_copy_nv12_to_planes_ex(arena, land_y, 8, land_uv, 8, 8, 4, false) == true);
+    assert(land_y[0] == 200 && land_y[31] == 200);
+    /* Fit (letterbox): 4x8 into 8x4 -> centered 2x4 box at x=2..3, left/right borders are black (0) */
+    assert(vcam_shm_copy_nv12_to_planes_ex(arena, land_y, 8, land_uv, 8, 8, 4, true) == true);
+    assert(land_y[0] == 0 && land_y[3] == 200 && land_y[7] == 0);
+    assert(vcam_shm_copy_nv12_to_p010_planes_ex(arena, (uint8_t *)land_p010_y, 16, (uint8_t *)land_p010_uv, 16, 8, 4, true) == true);
+    assert(land_p010_y[0] == 0 && land_p010_y[3] == vcam_u8_to_p010(200) && land_p010_y[7] == 0);
+
     free(arena);
 }
 

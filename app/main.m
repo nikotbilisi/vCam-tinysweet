@@ -516,18 +516,21 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     double durSec = CMTimeGetSeconds(asset.duration);
     if (!(durSec > 0.0) || isnan(durSec) || isinf(durSec)) durSec = 5.0;
 
-    const uint64_t kMaxBytes = 192ULL * 1024ULL * 1024ULL;
-    const uint32_t kMaxFrames = 900u;
-    const uint32_t candSides[6] = { 1280u, 960u, 960u, 768u, 640u, 480u };
-    const double   candFps[6]   = {  30.0, 30.0, 24.0, 24.0, 20.0, 15.0 };
+    const uint64_t kMaxBytes = 512ULL * 1024ULL * 1024ULL;
+    const uint32_t kMaxFrames = 1200u;
+    const uint32_t candSides[9] = { 1920u, 1920u, 1440u, 1440u, 1280u, 1280u, 1080u, 960u, 720u };
+    const double   candFps[9]   = {  30.0,  24.0,  30.0,  24.0,  30.0,  24.0,  24.0, 24.0, 20.0 };
 
-    uint32_t outW = 480u, outH = 640u;
-    double targetFps = 15.0;
-    for (int i = 0; i < 6; i++) {
+    double srcNominalFps = track.nominalFrameRate > 1.0f ? (double)track.nominalFrameRate : 30.0;
+    uint32_t outW = 720u, outH = 1280u;
+    double targetFps = 20.0;
+    for (int i = 0; i < 9; i++) {
         uint32_t cw = 0, ch = 0;
         vcam_fit_even_box(dispW, dispH, candSides[i], &cw, &ch);
+        double effFps = fmin(srcNominalFps, candFps[i]);
+        if (effFps < 1.0) effFps = 24.0;
         uint64_t fbytes = (uint64_t)cw * (uint64_t)ch + (uint64_t)cw * (uint64_t)(ch / 2u);
-        uint32_t estFrames = (uint32_t)ceil(durSec * candFps[i]);
+        uint32_t estFrames = (uint32_t)ceil(durSec * effFps);
         if (estFrames < 1u) estFrames = 1u;
         outW = cw;
         outH = ch;
@@ -536,6 +539,7 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
             break;
         }
     }
+    bool downsampleFps = (srcNominalFps > targetFps + 1.0);
 
     size_t frameBytes = (size_t)outW * (size_t)outH + (size_t)outW * (size_t)(outH / 2u);
     uint32_t maxFramesBySize = (uint32_t)(kMaxBytes / (uint64_t)frameBytes);
@@ -606,7 +610,7 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
                         double relSec = ptsSec - firstPts;
                         if (relSec < 0.0) relSec = 0.0;
 
-                        if (nextAcceptSec < 0.0 || relSec + 0.002 >= nextAcceptSec) {
+                        if (!downsampleFps || nextAcceptSec < 0.0 || relSec + 0.002 >= nextAcceptSec) {
                             CVImageBufferRef ib = CMSampleBufferGetImageBuffer(sample);
                             if (ib && CVPixelBufferGetPlaneCount(ib) >= 2 &&
                                 CVPixelBufferLockBaseAddress(ib, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
@@ -626,6 +630,9 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
 
                                 if (transformed && vcam_write_all(fd, nv12Frame, frameBytes)) {
                                     uint64_t pns = (uint64_t)(relSec * 1e9);
+                                    if (writtenFrames > 0u && pns <= ptsTable[writtenFrames - 1u]) {
+                                        pns = ptsTable[writtenFrames - 1u] + 1000000ULL;
+                                    }
                                     ptsTable[writtenFrames] = pns;
                                     lastPtsNs = pns;
                                     if (!firstPreview) {
@@ -799,6 +806,7 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
 @property (nonatomic, strong) UISwitch *enableSwitch;
 @property (nonatomic, strong) UISwitch *pauseSwitch;
 @property (nonatomic, strong) UISwitch *mirrorSwitch;
+@property (nonatomic, strong) UISwitch *fitSwitch;
 @property (nonatomic, strong) UISegmentedControl *rotationControl;
 @property (nonatomic, strong) UIButton *photosBtn;
 @property (nonatomic, strong) UIButton *filesBtn;
@@ -930,13 +938,15 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
         [cardStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12.0],
     ]];
 
-    UISwitch *enSw = nil, *paSw = nil, *miSw = nil;
+    UISwitch *enSw = nil, *paSw = nil, *miSw = nil, *fitSw = nil;
     [cardStack addArrangedSubview:[self buildSwitchRowWithTitle:@"Enable Virtual Camera" switchOut:&enSw]];
     [cardStack addArrangedSubview:[self buildSwitchRowWithTitle:@"Pause Playback" switchOut:&paSw]];
     [cardStack addArrangedSubview:[self buildSwitchRowWithTitle:@"Mirror Horizontally" switchOut:&miSw]];
+    [cardStack addArrangedSubview:[self buildSwitchRowWithTitle:@"Keep Full Frame (No Crop)" switchOut:&fitSw]];
     self.enableSwitch = enSw;
     self.pauseSwitch = paSw;
     self.mirrorSwitch = miSw;
+    self.fitSwitch = fitSw;
 
     UILabel *rotLbl = [[UILabel alloc] init];
     rotLbl.text = @"Rotation (adjust if camera preview is sideways)";
@@ -1041,6 +1051,7 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     self.enableSwitch.on = (ctrl & VCAM_CTRL_ENABLED) != 0;
     self.pauseSwitch.on  = (ctrl & VCAM_CTRL_PAUSED) != 0;
     self.mirrorSwitch.on = (ctrl & VCAM_CTRL_MIRROR_HORIZ) != 0;
+    self.fitSwitch.on    = (ctrl & VCAM_CTRL_FIT_LETTERBOX) != 0;
     NSInteger rotIdx = (NSInteger)((ctrl & VCAM_CTRL_ROT_MASK) >> VCAM_CTRL_ROT_SHIFT);
     if (rotIdx >= 0 && rotIdx < 4) self.rotationControl.selectedSegmentIndex = rotIdx;
 }
@@ -1050,6 +1061,7 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     if (self.enableSwitch.isOn) flags |= VCAM_CTRL_ENABLED;
     if (self.pauseSwitch.isOn)  flags |= VCAM_CTRL_PAUSED;
     if (self.mirrorSwitch.isOn) flags |= VCAM_CTRL_MIRROR_HORIZ;
+    if (self.fitSwitch.isOn)    flags |= VCAM_CTRL_FIT_LETTERBOX;
     NSInteger rotIdx = self.rotationControl.selectedSegmentIndex;
     if (rotIdx >= 0 && rotIdx < 4) {
         flags |= ((uint64_t)rotIdx << VCAM_CTRL_ROT_SHIFT);
