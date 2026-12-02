@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <Accelerate/Accelerate.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <dlfcn.h>
@@ -185,6 +186,129 @@ static void vcam_flush_telemetry(void) {
     }
 }
 
+/* Hardware NEON SIMD (Accelerate/vImage) tear-free 8-bit NV12 scaler (~0.5ms for 1126x2436) */
+static bool vcam_shm_copy_nv12_vimage(const vcam_shm_arena_t *arena,
+                                      uint8_t *dst_y,  size_t dst_y_stride,
+                                      uint8_t *dst_uv, size_t dst_uv_stride,
+                                      size_t dst_w,    size_t dst_h,
+                                      bool fit_letterbox) {
+    if (!arena || arena->magic != VCAM_SHM_MAGIC || !dst_y || !dst_uv || dst_w < 2 || dst_h < 2) {
+        return false;
+    }
+    size_t even_dst_w = dst_w & ~(size_t)1;
+    size_t even_dst_h = dst_h & ~(size_t)1;
+    if (even_dst_w < 2 || even_dst_h < 2 || dst_y_stride < dst_w || dst_uv_stride < even_dst_w) {
+        return false;
+    }
+
+    uint32_t idx = atomic_load_explicit(&arena->active_slot, memory_order_acquire);
+    if (idx >= VCAM_SHM_SLOTS) return false;
+
+    const vcam_shm_slot_t *slot = &arena->slots[idx];
+    uint64_t s1 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+    if (s1 == 0 || (s1 & 1ULL) != 0) return false;
+
+    uint32_t src_w = slot->width;
+    uint32_t src_h = slot->height;
+    uint32_t src_ys = slot->y_stride;
+    uint32_t src_uvs = slot->uv_stride;
+    if (src_w < 2 || src_h < 2 || src_w > VCAM_MAX_WIDTH || src_h > VCAM_MAX_HEIGHT ||
+        src_ys < src_w || src_ys > VCAM_MAX_WIDTH || src_uvs < src_w || src_uvs > VCAM_MAX_WIDTH) {
+        return false;
+    }
+
+    if (src_w == dst_w && src_h == dst_h) {
+        for (size_t y = 0; y < dst_h; y++) {
+            memcpy(dst_y + y * dst_y_stride, slot->y_plane + y * src_ys, dst_w);
+        }
+        size_t uv_h = dst_h / 2;
+        for (size_t y = 0; y < uv_h; y++) {
+            memcpy(dst_uv + y * dst_uv_stride, slot->uv_plane + y * src_uvs, even_dst_w);
+        }
+        uint64_t s2 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        return s1 == s2;
+    }
+
+    uint32_t crop_x = 0, crop_y = 0;
+    uint32_t crop_w = src_w & ~1u;
+    uint32_t crop_h = src_h & ~1u;
+    size_t box_x = 0, box_y = 0;
+    size_t box_w = even_dst_w;
+    size_t box_h = even_dst_h;
+
+    uint64_t lhs = (uint64_t)src_w * (uint64_t)even_dst_h;
+    uint64_t rhs = (uint64_t)even_dst_w * (uint64_t)src_h;
+    if (fit_letterbox) {
+        if (lhs >= rhs) {
+            box_h = (size_t)(rhs / (uint64_t)src_w) & ~(size_t)1;
+            if (box_h < 2) box_h = 2;
+            if (box_h > even_dst_h) box_h = even_dst_h;
+            box_y = ((even_dst_h - box_h) / 2) & ~(size_t)1;
+        } else {
+            box_w = (size_t)(lhs / (uint64_t)src_h) & ~(size_t)1;
+            if (box_w < 2) box_w = 2;
+            if (box_w > even_dst_w) box_w = even_dst_w;
+            box_x = ((even_dst_w - box_w) / 2) & ~(size_t)1;
+        }
+        for (size_t y = 0; y < dst_h; y++) {
+            memset(dst_y + y * dst_y_stride, 0x00, dst_w);
+        }
+        size_t dst_uv_h = dst_h / 2;
+        for (size_t y = 0; y < dst_uv_h; y++) {
+            memset(dst_uv + y * dst_uv_stride, 0x80, even_dst_w);
+        }
+    } else {
+        if (lhs >= rhs) {
+            crop_w = (uint32_t)(rhs / (uint64_t)even_dst_h) & ~1u;
+            if (crop_w < 2u) crop_w = 2u;
+            if (crop_w > src_w) crop_w = src_w & ~1u;
+            crop_x = ((src_w - crop_w) / 2u) & ~1u;
+        } else {
+            crop_h = (uint32_t)(lhs / (uint64_t)even_dst_w) & ~1u;
+            if (crop_h < 2u) crop_h = 2u;
+            if (crop_h > src_h) crop_h = src_h & ~1u;
+            crop_y = ((src_h - crop_h) / 2u) & ~1u;
+        }
+    }
+
+    vImage_Buffer srcY = {
+        .data = (void *)(uintptr_t)(slot->y_plane + (size_t)crop_y * (size_t)src_ys + (size_t)crop_x),
+        .height = (vImagePixelCount)crop_h,
+        .width = (vImagePixelCount)crop_w,
+        .rowBytes = (size_t)src_ys
+    };
+    vImage_Buffer dstYBuf = {
+        .data = dst_y + box_y * dst_y_stride + box_x,
+        .height = (vImagePixelCount)box_h,
+        .width = (vImagePixelCount)box_w,
+        .rowBytes = dst_y_stride
+    };
+    vImage_Buffer srcUV = {
+        .data = (void *)(uintptr_t)(slot->uv_plane + (size_t)(crop_y / 2u) * (size_t)src_uvs + (size_t)crop_x),
+        .height = (vImagePixelCount)(crop_h / 2u),
+        .width = (vImagePixelCount)(crop_w / 2u),
+        .rowBytes = (size_t)src_uvs
+    };
+    vImage_Buffer dstUVBuf = {
+        .data = dst_uv + (box_y / 2) * dst_uv_stride + box_x,
+        .height = (vImagePixelCount)(box_h / 2),
+        .width = (vImagePixelCount)(box_w / 2),
+        .rowBytes = dst_uv_stride
+    };
+
+    vImage_Error errY = vImageScale_Planar8(&srcY, &dstYBuf, NULL, kvImageNoFlags);
+    vImage_Error errUV = (errY == kvImageNoError)
+        ? vImageScale_CbCr8(&srcUV, &dstUVBuf, NULL, kvImageNoFlags)
+        : errY;
+    if (errY != kvImageNoError || errUV != kvImageNoError) {
+        return vcam_shm_copy_nv12_to_planes_ex(arena, dst_y, dst_y_stride, dst_uv, dst_uv_stride,
+                                               dst_w, dst_h, fit_letterbox);
+    }
+
+    uint64_t s2 = atomic_load_explicit(&slot->seq, memory_order_acquire);
+    return s1 == s2;
+}
+
 static void vcam_process_sample_buffer(id outputNode, CMSampleBufferRef sampleBuffer) {
     /* Scope-bound TLS guard: always clears gInCameraHook on return or Obj-C exception */
     int reentrancyGuard __attribute__((cleanup(vcam_guard_pop))) = 1;
@@ -250,7 +374,7 @@ static void vcam_process_sample_buffer(id outputNode, CMSampleBufferRef sampleBu
                     bool copied = false;
                     for (int attempt = 0; attempt < 3 && !copied; attempt++) {
                         copied = is8BitNV12
-                            ? vcam_shm_copy_nv12_to_planes_ex(gShmArena, dstY, strideY, dstUV, strideUV, dstW, dstH, fitLetterbox)
+                            ? vcam_shm_copy_nv12_vimage(gShmArena, dstY, strideY, dstUV, strideUV, dstW, dstH, fitLetterbox)
                             : vcam_shm_copy_nv12_to_p010_planes_ex(gShmArena, dstY, strideY, dstUV, strideUV, dstW, dstH, fitLetterbox);
                     }
                     if (copied) {

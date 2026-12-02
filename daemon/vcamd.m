@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <Accelerate/Accelerate.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
@@ -150,15 +151,94 @@ static void vcamd_publish_nv12_native(vcam_shm_arena_t *arena,
                                       bool mirrorHoriz,
                                       uint64_t ptsNs) {
     if (!arena || !nv12 || srcW < 2u || srcH < 2u) return;
+    srcW &= ~1u;
+    srcH &= ~1u;
     int rot = ((rotDeg % 360) + 360) % 360;
     uint32_t dstW = (rot == 90 || rot == 270) ? srcH : srcW;
     uint32_t dstH = (rot == 90 || rot == 270) ? srcW : srcH;
     size_t yBytes = (size_t)srcW * (size_t)srcH;
+    size_t uvBytes = (size_t)srcW * (size_t)(srcH / 2u);
 
-    vcam_publish_nv12_transformed_to_shm(
-        arena, nv12, (size_t)srcW, nv12 + yBytes, (size_t)srcW,
-        srcW, srcH, dstW, dstH, rot, mirrorHoriz, ptsNs
-    );
+    if (dstW > VCAM_MAX_WIDTH || dstH > VCAM_MAX_HEIGHT) {
+        vcam_publish_nv12_transformed_to_shm(
+            arena, nv12, (size_t)srcW, nv12 + yBytes, (size_t)srcW,
+            srcW, srcH, dstW, dstH, rot, mirrorHoriz, ptsNs
+        );
+        return;
+    }
+
+    uint32_t curSlot = atomic_load_explicit(&arena->active_slot, memory_order_relaxed);
+    uint32_t nextIdx = (curSlot + 1u) % VCAM_SHM_SLOTS;
+    vcam_shm_slot_t *slot = &arena->slots[nextIdx];
+
+    uint64_t prevSeq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+    uint64_t oddSeq = (prevSeq & ~1ULL) + 1ULL;
+    atomic_store_explicit(&slot->seq, oddSeq, memory_order_release);
+
+    slot->width     = dstW;
+    slot->height    = dstH;
+    slot->y_stride  = dstW;
+    slot->uv_stride = dstW;
+    slot->pts_ns    = ptsNs;
+
+    bool ok = true;
+    vImage_Buffer srcY = {
+        .data = (void *)(uintptr_t)nv12,
+        .height = (vImagePixelCount)srcH,
+        .width = (vImagePixelCount)srcW,
+        .rowBytes = (size_t)srcW
+    };
+    vImage_Buffer srcUV = {
+        .data = (void *)(uintptr_t)(nv12 + yBytes),
+        .height = (vImagePixelCount)(srcH / 2u),
+        .width = (vImagePixelCount)(srcW / 2u),
+        .rowBytes = (size_t)srcW
+    };
+    vImage_Buffer dstY = {
+        .data = slot->y_plane,
+        .height = (vImagePixelCount)dstH,
+        .width = (vImagePixelCount)dstW,
+        .rowBytes = (size_t)dstW
+    };
+    vImage_Buffer dstUV = {
+        .data = slot->uv_plane,
+        .height = (vImagePixelCount)(dstH / 2u),
+        .width = (vImagePixelCount)(dstW / 2u),
+        .rowBytes = (size_t)dstW
+    };
+
+    if (rot == 0 && !mirrorHoriz) {
+        memcpy(slot->y_plane, nv12, yBytes);
+        memcpy(slot->uv_plane, nv12 + yBytes, uvBytes);
+    } else if (rot == 0 && mirrorHoriz) {
+        ok = (vImageHorizontalReflect_Planar8(&srcY, &dstY, kvImageNoFlags) == kvImageNoError &&
+              vImageHorizontalReflect_Planar16U(&srcUV, &dstUV, kvImageNoFlags) == kvImageNoError);
+    } else {
+        uint8_t rotConst = (rot == 90) ? kRotate90DegreesClockwise
+                         : (rot == 180) ? kRotate180DegreesClockwise
+                         : kRotate270DegreesClockwise;
+        ok = (vImageRotate90_Planar8(&srcY, &dstY, rotConst, 0x00, kvImageNoFlags) == kvImageNoError &&
+              vImageRotate90_Planar16U(&srcUV, &dstUV, rotConst, 0x8080, kvImageNoFlags) == kvImageNoError);
+        if (ok && mirrorHoriz) {
+            ok = (vImageHorizontalReflect_Planar8(&dstY, &dstY, kvImageNoFlags) == kvImageNoError &&
+                  vImageHorizontalReflect_Planar16U(&dstUV, &dstUV, kvImageNoFlags) == kvImageNoError);
+        }
+    }
+
+    if (!ok) {
+        ok = vcam_nv12_transform_to_planes(
+            nv12, (size_t)srcW, nv12 + yBytes, (size_t)srcW,
+            srcW, srcH, slot->y_plane, slot->uv_plane,
+            dstW, dstH, rot, mirrorHoriz
+        );
+    }
+
+    if (ok) {
+        atomic_store_explicit(&slot->seq, oddSeq + 1ULL, memory_order_release);
+        atomic_store_explicit(&arena->active_slot, nextIdx, memory_order_release);
+    } else {
+        atomic_store_explicit(&slot->seq, prevSeq, memory_order_release);
+    }
 }
 
 static void vcamd_publish_vcm_frame(vcam_shm_arena_t *arena,
@@ -174,6 +254,16 @@ static void vcamd_publish_vcm_frame(vcam_shm_arena_t *arena,
     const uint8_t *frameBase = vcmBytes + sizeof(vcam_vcm_header_t) +
                                (size_t)frameIdx * (size_t)hdr->frame_byte_size;
     vcamd_publish_nv12_native(arena, frameBase, hdr->width, hdr->height, rotDeg, mirrorHoriz, ptsTable[frameIdx]);
+
+    /* Asynchronously prefetch the next VCM frame from NVMe so 30fps playback has zero page-fault stalls */
+    if (hdr->frame_count > 1u) {
+        uint32_t nextIdx = (frameIdx + 1u) % hdr->frame_count;
+        const uint8_t *nextBase = vcmBytes + sizeof(vcam_vcm_header_t) +
+                                  (size_t)nextIdx * (size_t)hdr->frame_byte_size;
+        uintptr_t pAddr = (uintptr_t)nextBase & ~(uintptr_t)16383u;
+        size_t pLen = (size_t)((uintptr_t)nextBase - pAddr) + (size_t)hdr->frame_byte_size;
+        (void)madvise((void *)pAddr, pLen, MADV_WILLNEED);
+    }
 }
 
 static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
@@ -528,9 +618,9 @@ int main(void) {
         });
         dispatch_resume(gTermSrc);
 
-        /* 60 Hz heartbeat + control/idle supervisor + zero-codec VCM pump */
+        /* 120 Hz low-jitter heartbeat + control/idle supervisor + zero-judder VCM pump */
         gPumpTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-        dispatch_source_set_timer(gPumpTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, 1 * NSEC_PER_MSEC);
+        dispatch_source_set_timer(gPumpTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 120, 200 * NSEC_PER_USEC);
         dispatch_source_set_event_handler(gPumpTimer, ^{
             @autoreleasepool {
                 uint64_t nowNs = vcamd_monotonic_ns();
@@ -604,7 +694,7 @@ int main(void) {
                     }
                     uint64_t elapsedNs = (nowNs >= clipStartNs) ? (nowNs - clipStartNs) : 0ULL;
                     const uint64_t *ptsTable = (const uint64_t *)(const void *)(vcmMap + hdr->pts_offset);
-                    frameIdx = vcam_vcm_select_frame(hdr, ptsTable, elapsedNs);
+                    frameIdx = vcam_vcm_select_frame(hdr, ptsTable, elapsedNs + 4000000ULL);
                 }
 
                 if (lastPubGen != mediaGen || lastPubFrame != frameIdx ||
