@@ -161,12 +161,12 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 2. Build RootHide (arm64e) and Rootless (arm64 + arm64e) packages in parallel
-  #    on Apple Silicon (macos-15) with content-addressed Theos & SDK cache
+  #    on Apple Silicon (macos-26) with content-addressed Theos & SDK cache
   # ---------------------------------------------------------------------------
   build:
     name: Build ${{ matrix.scheme }} DEB
     needs: lint-and-test
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -201,7 +201,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/Library/Caches/Homebrew
-          key: brew-${{ runner.os }}-ldid-dpkg-make-v2
+          key: brew-macos26-ldid-dpkg-make-v1
 
       - name: Install build tools (ldid, dpkg, gnu-make)
         shell: bash
