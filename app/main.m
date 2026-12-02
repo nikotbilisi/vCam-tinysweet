@@ -203,7 +203,7 @@ static bool vcam_render_cgimage_to_nv12(CGImageRef cgImg,
         return false;
     }
 
-    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
     CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)outW, (CGFloat)outH), cgImg);
     CGContextRelease(ctx);
 
@@ -300,6 +300,7 @@ static BOOL vcam_finalize_vcm_and_config(NSString *runDir,
     NSString *cfgPath = [runDir stringByAppendingPathComponent:@"active.plist"];
     NSDictionary *cfg = @{
         @"mediaFile": @"selected.vcm",
+        @"mode": @"vcm",
         @"summary": summary ?: @"selected.vcm"
     };
     if (![cfg writeToFile:cfgPath atomically:YES]) {
@@ -488,6 +489,120 @@ static uint32_t vcam_decode_video_with_ffmpeg(NSString *ffmpegBin,
     int status = 0;
     (void)waitpid(pid, &status, 0);
     return written;
+}
+
+/* Fast original-resolution live video import when ffmpeg is installed (zero downscale, zero wait) */
+static BOOL vcam_install_original_video_for_ffmpeg(NSString *tempVideoPath,
+                                                   NSString *runDir,
+                                                   NSString *ffmpegBin,
+                                                   NSString **outSummary,
+                                                   UIImage **outPreview,
+                                                   NSError **outErr) {
+    NSURL *srcURL = [NSURL fileURLWithPath:tempVideoPath];
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:srcURL options:nil];
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!asset || !track) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:30 userInfo:@{
+                NSLocalizedDescriptionKey: @"No video track found in selected file."
+            }];
+        }
+        return NO;
+    }
+
+    int rotDeg = vcam_rotation_deg_from_transform(track.preferredTransform);
+    CGSize natSize = track.naturalSize;
+    uint32_t rawW = (uint32_t)llround(fabs(natSize.width));
+    uint32_t rawH = (uint32_t)llround(fabs(natSize.height));
+    uint32_t dispW = (rotDeg == 90 || rotDeg == 270) ? rawH : rawW;
+    uint32_t dispH = (rotDeg == 90 || rotDeg == 270) ? rawW : rawH;
+    uint32_t outW = 0, outH = 0;
+    vcam_fit_even_box(dispW, dispH, VCAM_MAX_WIDTH, &outW, &outH);
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *ext = tempVideoPath.pathExtension.lowercaseString;
+    if (ext.length == 0) ext = @"mov";
+    NSString *fileName = [NSString stringWithFormat:@"selected.%@", ext];
+    NSString *destPath = [runDir stringByAppendingPathComponent:fileName];
+    NSString *tmpDest = [runDir stringByAppendingPathComponent:@".selected_video.tmp"];
+    [fm removeItemAtPath:tmpDest error:nil];
+
+    NSError *cpErr = nil;
+    if (![fm copyItemAtPath:tempVideoPath toPath:tmpDest error:&cpErr]) {
+        if (outErr) *outErr = cpErr;
+        return NO;
+    }
+    chmod(tmpDest.fileSystemRepresentation, 0644);
+    if (rename(tmpDest.fileSystemRepresentation, destPath.fileSystemRepresentation) != 0) {
+        [fm removeItemAtPath:tmpDest error:nil];
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{
+                NSLocalizedDescriptionKey: @"Failed to atomically install original video."
+            }];
+        }
+        return NO;
+    }
+
+    for (NSString *entry in ([fm contentsOfDirectoryAtPath:runDir error:nil] ?: @[])) {
+        if ([entry hasPrefix:@"selected."] && ![entry isEqualToString:fileName]) {
+            [fm removeItemAtPath:[runDir stringByAppendingPathComponent:entry] error:nil];
+        }
+    }
+
+    /* Extract 1 preview frame (native ImgGen first, 1-frame ffmpeg fallback) */
+    UIImage *preview = nil;
+    AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    gen.appliesPreferredTrackTransform = YES;
+    gen.maximumSize = CGSizeMake(480.0, 480.0);
+    CGImageRef cg = [gen copyCGImageAtTime:kCMTimeZero actualTime:NULL error:nil];
+    if (cg) {
+        preview = [UIImage imageWithCGImage:cg];
+        CGImageRelease(cg);
+    }
+    if (!preview && ffmpegBin) {
+        uint32_t pw = 0, ph = 0;
+        vcam_fit_even_box(outW, outH, 480u, &pw, &ph);
+        size_t fbytes = (size_t)pw * (size_t)ph + (size_t)pw * (size_t)(ph / 2u);
+        uint8_t *buf = (uint8_t *)malloc(fbytes);
+        uint64_t pts0 = 0;
+        int nullFd = open("/dev/null", O_WRONLY);
+        if (buf && nullFd >= 0) {
+            (void)vcam_decode_video_with_ffmpeg(ffmpegBin, destPath, nullFd, pw, ph, 1.0, 1u,
+                                                buf, fbytes, &pts0, NULL, &preview, nil);
+        }
+        if (nullFd >= 0) close(nullFd);
+        free(buf);
+    }
+
+    NSString *previewPath = [runDir stringByAppendingPathComponent:@"preview.jpg"];
+    if (preview) {
+        NSData *jpg = UIImageJPEGRepresentation(preview, 0.85);
+        if (jpg && [jpg writeToFile:previewPath atomically:YES]) {
+            chmod(previewPath.fileSystemRepresentation, 0644);
+        }
+    }
+
+    NSString *summary = [NSString stringWithFormat:@"Video Original (%ux%u · live stream)", outW, outH];
+    NSString *cfgPath = [runDir stringByAppendingPathComponent:@"active.plist"];
+    NSDictionary *cfg = @{
+        @"mediaFile": fileName,
+        @"mode": @"ffmpeg",
+        @"width": @(outW),
+        @"height": @(outH),
+        @"summary": summary
+    };
+    if (![cfg writeToFile:cfgPath atomically:YES]) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:31 userInfo:@{
+                NSLocalizedDescriptionKey: @"Failed to write active.plist"
+            }];
+        }
+        return NO;
+    }
+    chmod(cfgPath.fileSystemRepresentation, 0644);
+    if (outSummary) *outSummary = summary;
+    if (outPreview) *outPreview = preview;
+    return YES;
 }
 
 static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
@@ -1113,8 +1228,12 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     NSString *runDir = vcam_app_run_dir();
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm removeItemAtPath:[runDir stringByAppendingPathComponent:@"active.plist"] error:nil];
-    [fm removeItemAtPath:[runDir stringByAppendingPathComponent:@"selected.vcm"] error:nil];
     [fm removeItemAtPath:[runDir stringByAppendingPathComponent:@"preview.jpg"] error:nil];
+    for (NSString *entry in ([fm contentsOfDirectoryAtPath:runDir error:nil] ?: @[])) {
+        if ([entry hasPrefix:@"selected."]) {
+            [fm removeItemAtPath:[runDir stringByAppendingPathComponent:entry] error:nil];
+        }
+    }
     self.previewImageView.image = nil;
     [self postReloadDoubleTap];
     [self refreshStatus];
@@ -1168,11 +1287,11 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
 
     [self setImportBusy:YES message:@"Encoding photo to NV12..."];
 
-    /* Normalize EXIF orientation + Display P3 -> 8-bit sRGB on main UIKit thread */
+    /* Normalize EXIF orientation + Display P3 -> 8-bit sRGB up to 2560px on main UIKit thread */
     uint32_t srcW = (uint32_t)llround(img.size.width * img.scale);
     uint32_t srcH = (uint32_t)llround(img.size.height * img.scale);
     uint32_t outW = 0, outH = 0;
-    vcam_fit_even_box(srcW, srcH, 1920u, &outW, &outH);
+    vcam_fit_even_box(srcW, srcH, VCAM_MAX_WIDTH, &outW, &outH);
 
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
     fmt.scale = 1.0;
@@ -1207,7 +1326,8 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
                                                     error:nil];
     chmod(runDir.fileSystemRepresentation, 0755);
 
-    [self setImportBusy:YES message:@"Decoding video frames (0%)..."];
+    NSString *ffmpegBin = vcam_find_ffmpeg_path();
+    [self setImportBusy:YES message:(ffmpegBin ? @"Loading original video..." : @"Decoding video frames (0%)...")];
     UIBackgroundTaskIdentifier bgTask = [[UIApplication sharedApplication] beginBackgroundTaskWithExpirationHandler:nil];
 
     __weak typeof(self) weakSelf = self;
@@ -1215,19 +1335,26 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
         NSString *summary = nil;
         UIImage *preview = nil;
         NSError *err = nil;
-        BOOL ok = vcam_write_vcm_from_video(
-            [NSURL fileURLWithPath:tempVideoPath],
-            runDir,
-            ^(NSString *status) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    __strong typeof(weakSelf) s = weakSelf;
-                    if (s && s.isImporting) s.mediaLabel.text = status;
-                });
-            },
-            &summary,
-            &preview,
-            &err
-        );
+        BOOL ok = NO;
+        if (ffmpegBin) {
+            ok = vcam_install_original_video_for_ffmpeg(tempVideoPath, runDir, ffmpegBin, &summary, &preview, &err);
+        }
+        if (!ok) {
+            err = nil;
+            ok = vcam_write_vcm_from_video(
+                [NSURL fileURLWithPath:tempVideoPath],
+                runDir,
+                ^(NSString *status) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSelf) s = weakSelf;
+                        if (s && s.isImporting) s.mediaLabel.text = status;
+                    });
+                },
+                &summary,
+                &preview,
+                &err
+            );
+        }
         [[NSFileManager defaultManager] removeItemAtPath:tempVideoPath error:nil];
 
         dispatch_async(dispatch_get_main_queue(), ^{

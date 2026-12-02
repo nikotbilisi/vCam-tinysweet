@@ -169,12 +169,12 @@ static inline size_t vcam_pts_select_index(const double *pts_sec,
 }
 
 /* --------------------------------------------------------------------------
- * 4. Triple-buffered seqlock NV12 ('420f') shared memory arena
+ * 4. Triple-buffered seqlock NV12 ('420f') shared memory arena (up to 2560x2560)
  * -------------------------------------------------------------------------- */
-#define VCAM_SHM_MAGIC       0x5643414D32303031ULL /* "VCAM2001" */
+#define VCAM_SHM_MAGIC       0x5643414D32353630ULL /* "VCAM2560" */
 #define VCAM_SHM_SLOTS       3u
-#define VCAM_MAX_WIDTH       1920u
-#define VCAM_MAX_HEIGHT      1920u
+#define VCAM_MAX_WIDTH       2560u
+#define VCAM_MAX_HEIGHT      2560u
 #define VCAM_Y_PLANE_MAX     (VCAM_MAX_WIDTH * VCAM_MAX_HEIGHT)
 #define VCAM_UV_PLANE_MAX    (VCAM_MAX_WIDTH * (VCAM_MAX_HEIGHT / 2u))
 
@@ -502,7 +502,129 @@ static inline void vcam_publish_nv12_transformed_to_shm(vcam_shm_arena_t *arena,
     }
 }
 
-/* Tear-free 8-bit NV12 ('420f'/'420v') reader with aspect-preserving Fill or Fit (letterbox) */
+/* Bilinear Y + crisp UV helper for 8-bit NV12 box copy (zero division in inner loop) */
+static inline void vcam_copy_nv12_region_bilinear(const uint8_t *src_y, size_t src_ys,
+                                                  const uint8_t *src_uv, size_t src_uvs,
+                                                  uint32_t crop_x, uint32_t crop_y,
+                                                  uint32_t crop_w, uint32_t crop_h,
+                                                  uint8_t *dst_y, size_t dst_ys,
+                                                  uint8_t *dst_uv, size_t dst_uvs,
+                                                  size_t box_x, size_t box_y,
+                                                  size_t box_w, size_t box_h) {
+    uint32_t x_step = (box_w > 1) ? (uint32_t)((((uint64_t)(crop_w - 1u)) << 16) / (uint64_t)(box_w - 1u)) : 0u;
+    uint32_t y_step = (box_h > 1) ? (uint32_t)((((uint64_t)(crop_h - 1u)) << 16) / (uint64_t)(box_h - 1u)) : 0u;
+    for (size_t y = 0; y < box_h; y++) {
+        uint32_t ay = (uint32_t)((uint64_t)y * (uint64_t)y_step);
+        uint32_t sy0 = ay >> 16;
+        uint32_t sy1 = (sy0 + 1u < crop_h) ? (sy0 + 1u) : sy0;
+        uint32_t fy = (ay >> 8) & 0xFFu;
+        uint32_t ify = 256u - fy;
+        const uint8_t *srow0 = src_y + ((size_t)crop_y + sy0) * src_ys + crop_x;
+        const uint8_t *srow1 = src_y + ((size_t)crop_y + sy1) * src_ys + crop_x;
+        uint8_t *drow = dst_y + (box_y + y) * dst_ys + box_x;
+        uint32_t ax = 0;
+        for (size_t x = 0; x < box_w; x++, ax += x_step) {
+            uint32_t sx0 = ax >> 16;
+            uint32_t sx1 = (sx0 + 1u < crop_w) ? (sx0 + 1u) : sx0;
+            uint32_t fx = (ax >> 8) & 0xFFu;
+            uint32_t ifx = 256u - fx;
+            uint32_t top = (uint32_t)srow0[sx0] * ifx + (uint32_t)srow0[sx1] * fx;
+            uint32_t bot = (uint32_t)srow1[sx0] * ifx + (uint32_t)srow1[sx1] * fx;
+            drow[x] = (uint8_t)((top * ify + bot * fy + 32768u) >> 16);
+        }
+    }
+
+    size_t box_uv_h = box_h / 2;
+    size_t crop_uv_h = crop_h / 2;
+    size_t crop_uv_y = crop_y / 2;
+    size_t box_uv_pairs = box_w / 2;
+    size_t crop_uv_pairs = crop_w / 2;
+    uint32_t p_step = (box_uv_pairs > 1)
+        ? (uint32_t)((((uint64_t)(crop_uv_pairs - 1u)) << 16) / (uint64_t)(box_uv_pairs - 1u))
+        : 0u;
+    uint32_t uvy_step = (box_uv_h > 1)
+        ? (uint32_t)((((uint64_t)(crop_uv_h - 1u)) << 16) / (uint64_t)(box_uv_h - 1u))
+        : 0u;
+    for (size_t y = 0; y < box_uv_h; y++) {
+        uint32_t ay = (uint32_t)((uint64_t)y * (uint64_t)uvy_step);
+        size_t sy = crop_uv_y + (size_t)(ay >> 16);
+        const uint8_t *srow = src_uv + sy * src_uvs + crop_x;
+        uint8_t *drow = dst_uv + (box_y / 2 + y) * dst_uvs + box_x;
+        uint32_t ap = 0;
+        for (size_t p = 0; p < box_uv_pairs; p++, ap += p_step) {
+            size_t sp0 = (size_t)(ap >> 16);
+            size_t sp1 = (sp0 + 1 < crop_uv_pairs) ? (sp0 + 1) : sp0;
+            uint32_t fx = (ap >> 8) & 0xFFu;
+            uint32_t ifx = 256u - fx;
+            drow[p * 2]     = (uint8_t)(((uint32_t)srow[sp0 * 2]     * ifx + (uint32_t)srow[sp1 * 2]     * fx + 128u) >> 8);
+            drow[p * 2 + 1] = (uint8_t)(((uint32_t)srow[sp0 * 2 + 1] * ifx + (uint32_t)srow[sp1 * 2 + 1] * fx + 128u) >> 8);
+        }
+    }
+}
+
+/* Bilinear Y + crisp UV helper for 10-bit P010 ('x420') box copy */
+static inline void vcam_copy_p010_region_bilinear(const uint8_t *src_y, size_t src_ys,
+                                                  const uint8_t *src_uv, size_t src_uvs,
+                                                  uint32_t crop_x, uint32_t crop_y,
+                                                  uint32_t crop_w, uint32_t crop_h,
+                                                  uint8_t *dst_y, size_t dst_ys,
+                                                  uint8_t *dst_uv, size_t dst_uvs,
+                                                  size_t box_x, size_t box_y,
+                                                  size_t box_w, size_t box_h) {
+    uint32_t x_step = (box_w > 1) ? (uint32_t)((((uint64_t)(crop_w - 1u)) << 16) / (uint64_t)(box_w - 1u)) : 0u;
+    uint32_t y_step = (box_h > 1) ? (uint32_t)((((uint64_t)(crop_h - 1u)) << 16) / (uint64_t)(box_h - 1u)) : 0u;
+    for (size_t y = 0; y < box_h; y++) {
+        uint32_t ay = (uint32_t)((uint64_t)y * (uint64_t)y_step);
+        uint32_t sy0 = ay >> 16;
+        uint32_t sy1 = (sy0 + 1u < crop_h) ? (sy0 + 1u) : sy0;
+        uint32_t fy = (ay >> 8) & 0xFFu;
+        uint32_t ify = 256u - fy;
+        const uint8_t *srow0 = src_y + ((size_t)crop_y + sy0) * src_ys + crop_x;
+        const uint8_t *srow1 = src_y + ((size_t)crop_y + sy1) * src_ys + crop_x;
+        uint16_t *drow = (uint16_t *)(void *)(dst_y + (box_y + y) * dst_ys) + box_x;
+        uint32_t ax = 0;
+        for (size_t x = 0; x < box_w; x++, ax += x_step) {
+            uint32_t sx0 = ax >> 16;
+            uint32_t sx1 = (sx0 + 1u < crop_w) ? (sx0 + 1u) : sx0;
+            uint32_t fx = (ax >> 8) & 0xFFu;
+            uint32_t ifx = 256u - fx;
+            uint32_t top = (uint32_t)srow0[sx0] * ifx + (uint32_t)srow0[sx1] * fx;
+            uint32_t bot = (uint32_t)srow1[sx0] * ifx + (uint32_t)srow1[sx1] * fx;
+            drow[x] = vcam_u8_to_p010((uint8_t)((top * ify + bot * fy + 32768u) >> 16));
+        }
+    }
+
+    size_t box_uv_h = box_h / 2;
+    size_t crop_uv_h = crop_h / 2;
+    size_t crop_uv_y = crop_y / 2;
+    size_t box_uv_pairs = box_w / 2;
+    size_t crop_uv_pairs = crop_w / 2;
+    uint32_t p_step = (box_uv_pairs > 1)
+        ? (uint32_t)((((uint64_t)(crop_uv_pairs - 1u)) << 16) / (uint64_t)(box_uv_pairs - 1u))
+        : 0u;
+    uint32_t uvy_step = (box_uv_h > 1)
+        ? (uint32_t)((((uint64_t)(crop_uv_h - 1u)) << 16) / (uint64_t)(box_uv_h - 1u))
+        : 0u;
+    for (size_t y = 0; y < box_uv_h; y++) {
+        uint32_t ay = (uint32_t)((uint64_t)y * (uint64_t)uvy_step);
+        size_t sy = crop_uv_y + (size_t)(ay >> 16);
+        const uint8_t *srow = src_uv + sy * src_uvs + crop_x;
+        uint16_t *drow = (uint16_t *)(void *)(dst_uv + (box_y / 2 + y) * dst_uvs) + box_x;
+        uint32_t ap = 0;
+        for (size_t p = 0; p < box_uv_pairs; p++, ap += p_step) {
+            size_t sp0 = (size_t)(ap >> 16);
+            size_t sp1 = (sp0 + 1 < crop_uv_pairs) ? (sp0 + 1) : sp0;
+            uint32_t fx = (ap >> 8) & 0xFFu;
+            uint32_t ifx = 256u - fx;
+            uint8_t u = (uint8_t)(((uint32_t)srow[sp0 * 2]     * ifx + (uint32_t)srow[sp1 * 2]     * fx + 128u) >> 8);
+            uint8_t v = (uint8_t)(((uint32_t)srow[sp0 * 2 + 1] * ifx + (uint32_t)srow[sp1 * 2 + 1] * fx + 128u) >> 8);
+            drow[p * 2]     = vcam_u8_to_p010(u);
+            drow[p * 2 + 1] = vcam_u8_to_p010(v);
+        }
+    }
+}
+
+/* Tear-free 8-bit NV12 ('420f'/'420v') reader with bilinear aspect-preserving Fill or Fit */
 static inline bool vcam_shm_copy_nv12_to_planes_ex(const vcam_shm_arena_t *arena,
                                                    uint8_t *dst_y,  size_t dst_y_stride,
                                                    uint8_t *dst_uv, size_t dst_uv_stride,
@@ -540,7 +662,6 @@ static inline bool vcam_shm_copy_nv12_to_planes_ex(const vcam_shm_arena_t *arena
             memcpy(dst_uv + y * dst_uv_stride, slot->uv_plane + y * src_uvs, uv_row_bytes);
         }
     } else if (fit_letterbox) {
-        /* Aspect-Fit: preserve 100% of original frame without cropping; fill borders with black */
         uint64_t lhs = (uint64_t)src_w * (uint64_t)dst_h;
         uint64_t rhs = (uint64_t)dst_w * (uint64_t)src_h;
         size_t box_w = dst_w & ~(size_t)1;
@@ -567,34 +688,13 @@ static inline bool vcam_shm_copy_nv12_to_planes_ex(const vcam_shm_arena_t *arena
             memset(dst_uv + y * dst_uv_stride, 0x80, uv_row_bytes);
         }
 
-        uint32_t x_step = (uint32_t)((((uint64_t)src_w) << 16) / (uint64_t)box_w);
-        for (size_t y = 0; y < box_h; y++) {
-            size_t sy = (y * src_h) / box_h;
-            const uint8_t *srow = slot->y_plane + sy * src_ys;
-            uint8_t *drow = dst_y + (box_y + y) * dst_y_stride + box_x;
-            uint32_t ax = 0;
-            for (size_t x = 0; x < box_w; x++, ax += x_step) {
-                drow[x] = srow[ax >> 16];
-            }
-        }
-        size_t box_uv_h = box_h / 2;
-        size_t src_uv_h = src_h / 2;
-        size_t box_uv_pairs = box_w / 2;
-        size_t src_uv_pairs = src_w / 2;
-        uint32_t p_step = (uint32_t)((((uint64_t)src_uv_pairs) << 16) / (uint64_t)box_uv_pairs);
-        for (size_t y = 0; y < box_uv_h; y++) {
-            size_t sy = (y * src_uv_h) / box_uv_h;
-            const uint8_t *srow = slot->uv_plane + sy * src_uvs;
-            uint8_t *drow = dst_uv + (box_y / 2 + y) * dst_uv_stride + box_x;
-            uint32_t ap = 0;
-            for (size_t p = 0; p < box_uv_pairs; p++, ap += p_step) {
-                size_t sp = (size_t)(ap >> 16);
-                drow[p * 2]     = srow[sp * 2];
-                drow[p * 2 + 1] = srow[sp * 2 + 1];
-            }
-        }
+        vcam_copy_nv12_region_bilinear(
+            slot->y_plane, src_ys, slot->uv_plane, src_uvs,
+            0u, 0u, src_w, src_h,
+            dst_y, dst_y_stride, dst_uv, dst_uv_stride,
+            box_x, box_y, box_w, box_h
+        );
     } else {
-        /* Aspect-Fill: preserve exact aspect ratio with centered crop (zero stretching across nodes) */
         uint64_t lhs = (uint64_t)src_w * (uint64_t)dst_h;
         uint64_t rhs = (uint64_t)dst_w * (uint64_t)src_h;
         uint32_t crop_w = src_w & ~1u;
@@ -613,33 +713,12 @@ static inline bool vcam_shm_copy_nv12_to_planes_ex(const vcam_shm_arena_t *arena
             crop_y = ((src_h - crop_h) / 2u) & ~1u;
         }
 
-        uint32_t x_step = (uint32_t)((((uint64_t)crop_w) << 16) / (uint64_t)dst_w);
-        for (size_t y = 0; y < dst_h; y++) {
-            size_t sy = (size_t)crop_y + (y * (size_t)crop_h) / dst_h;
-            const uint8_t *srow = slot->y_plane + sy * src_ys + crop_x;
-            uint8_t *drow = dst_y + y * dst_y_stride;
-            uint32_t ax = 0;
-            for (size_t x = 0; x < dst_w; x++, ax += x_step) {
-                drow[x] = srow[ax >> 16];
-            }
-        }
-        size_t dst_uv_h = dst_h / 2;
-        size_t crop_uv_h = crop_h / 2;
-        size_t crop_uv_y = crop_y / 2;
-        size_t dst_uv_pairs = dst_w / 2;
-        size_t crop_uv_pairs = crop_w / 2;
-        uint32_t p_step = (uint32_t)((((uint64_t)crop_uv_pairs) << 16) / (uint64_t)dst_uv_pairs);
-        for (size_t y = 0; y < dst_uv_h; y++) {
-            size_t sy = crop_uv_y + (y * crop_uv_h) / dst_uv_h;
-            const uint8_t *srow = slot->uv_plane + sy * src_uvs + crop_x;
-            uint8_t *drow = dst_uv + y * dst_uv_stride;
-            uint32_t ap = 0;
-            for (size_t p = 0; p < dst_uv_pairs; p++, ap += p_step) {
-                size_t sp = (size_t)(ap >> 16);
-                drow[p * 2]     = srow[sp * 2];
-                drow[p * 2 + 1] = srow[sp * 2 + 1];
-            }
-        }
+        vcam_copy_nv12_region_bilinear(
+            slot->y_plane, src_ys, slot->uv_plane, src_uvs,
+            crop_x, crop_y, crop_w, crop_h,
+            dst_y, dst_y_stride, dst_uv, dst_uv_stride,
+            0, 0, dst_w, dst_h
+        );
     }
 
     uint64_t s2 = atomic_load_explicit(&slot->seq, memory_order_acquire);
@@ -653,7 +732,7 @@ static inline bool vcam_shm_copy_nv12_to_planes(const vcam_shm_arena_t *arena,
     return vcam_shm_copy_nv12_to_planes_ex(arena, dst_y, dst_y_stride, dst_uv, dst_uv_stride, dst_w, dst_h, false);
 }
 
-/* Tear-free 10-bit biplanar ('x420' / P010) writer with aspect-preserving Fill or Fit */
+/* Tear-free 10-bit biplanar ('x420' / P010) writer with bilinear aspect-preserving Fill or Fit */
 static inline bool vcam_shm_copy_nv12_to_p010_planes_ex(const vcam_shm_arena_t *arena,
                                                         uint8_t *dst_y,  size_t dst_y_stride,
                                                         uint8_t *dst_uv, size_t dst_uv_stride,
@@ -733,32 +812,12 @@ static inline bool vcam_shm_copy_nv12_to_p010_planes_ex(const vcam_shm_arena_t *
             for (size_t i = 0; i < uv_elems; i++) drow[i] = 0x8080u;
         }
 
-        uint32_t x_step = (uint32_t)((((uint64_t)src_w) << 16) / (uint64_t)box_w);
-        for (size_t y = 0; y < box_h; y++) {
-            size_t sy = (y * src_h) / box_h;
-            const uint8_t *srow = slot->y_plane + sy * src_ys;
-            uint16_t *drow = (uint16_t *)(void *)(dst_y + (box_y + y) * dst_y_stride) + box_x;
-            uint32_t ax = 0;
-            for (size_t x = 0; x < box_w; x++, ax += x_step) {
-                drow[x] = vcam_u8_to_p010(srow[ax >> 16]);
-            }
-        }
-        size_t box_uv_h = box_h / 2;
-        size_t src_uv_h = src_h / 2;
-        size_t box_uv_pairs = box_w / 2;
-        size_t src_uv_pairs = src_w / 2;
-        uint32_t p_step = (uint32_t)((((uint64_t)src_uv_pairs) << 16) / (uint64_t)box_uv_pairs);
-        for (size_t y = 0; y < box_uv_h; y++) {
-            size_t sy = (y * src_uv_h) / box_uv_h;
-            const uint8_t *srow = slot->uv_plane + sy * src_uvs;
-            uint16_t *drow = (uint16_t *)(void *)(dst_uv + (box_y / 2 + y) * dst_uv_stride) + box_x;
-            uint32_t ap = 0;
-            for (size_t p = 0; p < box_uv_pairs; p++, ap += p_step) {
-                size_t sp = (size_t)(ap >> 16);
-                drow[p * 2]     = vcam_u8_to_p010(srow[sp * 2]);
-                drow[p * 2 + 1] = vcam_u8_to_p010(srow[sp * 2 + 1]);
-            }
-        }
+        vcam_copy_p010_region_bilinear(
+            slot->y_plane, src_ys, slot->uv_plane, src_uvs,
+            0u, 0u, src_w, src_h,
+            dst_y, dst_y_stride, dst_uv, dst_uv_stride,
+            box_x, box_y, box_w, box_h
+        );
     } else {
         uint64_t lhs = (uint64_t)src_w * (uint64_t)dst_h;
         uint64_t rhs = (uint64_t)dst_w * (uint64_t)src_h;
@@ -778,33 +837,12 @@ static inline bool vcam_shm_copy_nv12_to_p010_planes_ex(const vcam_shm_arena_t *
             crop_y = ((src_h - crop_h) / 2u) & ~1u;
         }
 
-        uint32_t x_step = (uint32_t)((((uint64_t)crop_w) << 16) / (uint64_t)dst_w);
-        for (size_t y = 0; y < dst_h; y++) {
-            size_t sy = (size_t)crop_y + (y * (size_t)crop_h) / dst_h;
-            const uint8_t *srow = slot->y_plane + sy * src_ys + crop_x;
-            uint16_t *drow = (uint16_t *)(void *)(dst_y + y * dst_y_stride);
-            uint32_t ax = 0;
-            for (size_t x = 0; x < dst_w; x++, ax += x_step) {
-                drow[x] = vcam_u8_to_p010(srow[ax >> 16]);
-            }
-        }
-        size_t dst_uv_h = dst_h / 2;
-        size_t crop_uv_h = crop_h / 2;
-        size_t crop_uv_y = crop_y / 2;
-        size_t dst_uv_pairs = dst_w / 2;
-        size_t crop_uv_pairs = crop_w / 2;
-        uint32_t p_step = (uint32_t)((((uint64_t)crop_uv_pairs) << 16) / (uint64_t)dst_uv_pairs);
-        for (size_t y = 0; y < dst_uv_h; y++) {
-            size_t sy = crop_uv_y + (y * crop_uv_h) / dst_uv_h;
-            const uint8_t *srow = slot->uv_plane + sy * src_uvs + crop_x;
-            uint16_t *drow = (uint16_t *)(void *)(dst_uv + y * dst_uv_stride);
-            uint32_t ap = 0;
-            for (size_t p = 0; p < dst_uv_pairs; p++, ap += p_step) {
-                size_t sp = (size_t)(ap >> 16);
-                drow[p * 2]     = vcam_u8_to_p010(srow[sp * 2]);
-                drow[p * 2 + 1] = vcam_u8_to_p010(srow[sp * 2 + 1]);
-            }
-        }
+        vcam_copy_p010_region_bilinear(
+            slot->y_plane, src_ys, slot->uv_plane, src_uvs,
+            crop_x, crop_y, crop_w, crop_h,
+            dst_y, dst_y_stride, dst_uv, dst_uv_stride,
+            0, 0, dst_w, dst_h
+        );
     }
 
     uint64_t s2 = atomic_load_explicit(&slot->seq, memory_order_acquire);

@@ -1,26 +1,45 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+#import <errno.h>
 #import <fcntl.h>
 #import <notify.h>
+#import <pthread.h>
 #import <signal.h>
+#import <spawn.h>
 #import <stdlib.h>
 #import <sys/mman.h>
 #import <sys/stat.h>
+#import <sys/wait.h>
 #import <time.h>
 #import <unistd.h>
 
 #include "vcam_abi.h"
 
+extern char **environ;
+
 /* Retained for daemon lifetime so startup @autoreleasepool can drain before dispatch_main() */
 static dispatch_source_t gTermSrc   = nil;
 static dispatch_source_t gPumpTimer = nil;
+static dispatch_queue_t  gStreamQ   = nil;
 
-static void vcamd_raise_jetsam_limit_mb(uint32_t limitMB) {
+static pthread_mutex_t   gStreamLock    = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t  gStreamGen     = 0;
+static pid_t             gFfPid         = 0;
+static bool              gFfStopped     = false;
+static uint8_t          *gLastRawFrame  = NULL;
+static size_t            gLastRawBytes  = 0;
+static uint32_t          gLastRawW      = 0;
+static uint32_t          gLastRawH      = 0;
+static bool              gLastRawValid  = false;
+static int               gLastFfRot     = -1;
+static bool              gLastFfMirror  = false;
+
+static void vcamd_raise_jetsam_limit_pid_mb(pid_t pid, uint32_t limitMB) {
     typedef int (*vcam_memstatus_fn)(uint32_t command, int32_t pid, uint32_t flags, void *buffer, size_t buffersize);
     const uint32_t kMemorystatusCmdSetJetsamTaskLimit = 6u;
     vcam_memstatus_fn fn = (vcam_memstatus_fn)dlsym(RTLD_DEFAULT, "memorystatus_control");
-    if (fn) {
-        (void)fn(kMemorystatusCmdSetJetsamTaskLimit, getpid(), limitMB, NULL, 0);
+    if (fn && pid > 0) {
+        (void)fn(kMemorystatusCmdSetJetsamTaskLimit, (int32_t)pid, limitMB, NULL, 0);
     }
 }
 
@@ -30,14 +49,73 @@ static uint64_t vcamd_monotonic_ns(void) {
     return ((uint64_t)ts.tv_sec * 1000000000ULL) + (uint64_t)ts.tv_nsec;
 }
 
-static NSString *vcamd_run_directory(void) {
+static NSString *vcamd_jb_root(void) {
     NSString *execPath = NSBundle.mainBundle.executablePath ?: @"";
     NSRange usrRange = [execPath rangeOfString:@"/usr/libexec/"];
     if (usrRange.location != NSNotFound && usrRange.location > 0) {
-        NSString *jbPrefix = [execPath substringToIndex:usrRange.location];
-        return [jbPrefix stringByAppendingPathComponent:@"var/run/vcamd"];
+        return [execPath substringToIndex:usrRange.location];
     }
-    return @"/var/jb/var/run/vcamd";
+    return @"/var/jb";
+}
+
+static NSString *vcamd_run_directory(void) {
+    return [vcamd_jb_root() stringByAppendingPathComponent:@"var/run/vcamd"];
+}
+
+static NSString *vcamd_find_ffmpeg(void) {
+    NSString *jbRoot = vcamd_jb_root();
+    NSArray<NSString *> *cands = @[
+        [jbRoot stringByAppendingPathComponent:@"usr/bin/ffmpeg"],
+        @"/var/jb/usr/bin/ffmpeg",
+        @"/usr/bin/ffmpeg"
+    ];
+    for (NSString *c in cands) {
+        if (access(c.fileSystemRepresentation, X_OK) == 0) return c;
+    }
+    return nil;
+}
+
+static bool vcamd_read_exact(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t n = read(fd, p, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += (size_t)n;
+        rem -= (size_t)n;
+    }
+    return true;
+}
+
+static void vcamd_stop_ffmpeg_stream(void) {
+    atomic_fetch_add_explicit(&gStreamGen, 1ULL, memory_order_release);
+    pthread_mutex_lock(&gStreamLock);
+    pid_t pid = gFfPid;
+    gFfStopped = false;
+    gLastRawValid = false;
+    pthread_mutex_unlock(&gStreamLock);
+    if (pid > 0) {
+        kill(pid, SIGCONT);
+        kill(pid, SIGKILL);
+    }
+}
+
+static void vcamd_set_ffmpeg_paused(bool paused) {
+    pthread_mutex_lock(&gStreamLock);
+    if (gFfPid > 0 && gLastRawValid) {
+        if (paused && !gFfStopped) {
+            kill(gFfPid, SIGSTOP);
+            gFfStopped = true;
+        } else if (!paused && gFfStopped) {
+            kill(gFfPid, SIGCONT);
+            gFfStopped = false;
+        }
+    }
+    pthread_mutex_unlock(&gStreamLock);
 }
 
 static vcam_shm_arena_t *vcamd_open_shm_arena(NSString *runDir) {
@@ -78,9 +156,25 @@ static uint32_t vcamd_read_total_video_samples(int diag2CapTok, int diag2MsdTok)
     return total;
 }
 
-/* Publish frame strictly at its native (or 90/270-rotated native) dimensions.
- * Never re-crop to fluctuating cameracaptured graph nodes; each node in Tweak.x
- * performs its own aspect-preserving Fill/Fit copy without jitter. */
+static void vcamd_publish_nv12_native(vcam_shm_arena_t *arena,
+                                      const uint8_t *nv12,
+                                      uint32_t srcW,
+                                      uint32_t srcH,
+                                      int rotDeg,
+                                      bool mirrorHoriz,
+                                      uint64_t ptsNs) {
+    if (!arena || !nv12 || srcW < 2u || srcH < 2u) return;
+    int rot = ((rotDeg % 360) + 360) % 360;
+    uint32_t dstW = (rot == 90 || rot == 270) ? srcH : srcW;
+    uint32_t dstH = (rot == 90 || rot == 270) ? srcW : srcH;
+    size_t yBytes = (size_t)srcW * (size_t)srcH;
+
+    vcam_publish_nv12_transformed_to_shm(
+        arena, nv12, (size_t)srcW, nv12 + yBytes, (size_t)srcW,
+        srcW, srcH, dstW, dstH, rot, mirrorHoriz, ptsNs
+    );
+}
+
 static void vcamd_publish_vcm_frame(vcam_shm_arena_t *arena,
                                     const uint8_t *vcmBytes,
                                     uint32_t frameIdx,
@@ -90,30 +184,160 @@ static void vcamd_publish_vcm_frame(vcam_shm_arena_t *arena,
     const vcam_vcm_header_t *hdr = (const vcam_vcm_header_t *)(const void *)vcmBytes;
     if (frameIdx >= hdr->frame_count) frameIdx = 0;
 
-    int rot = ((rotDeg % 360) + 360) % 360;
-    uint32_t dstW = (rot == 90 || rot == 270) ? hdr->height : hdr->width;
-    uint32_t dstH = (rot == 90 || rot == 270) ? hdr->width  : hdr->height;
-
     const uint64_t *ptsTable = (const uint64_t *)(const void *)(vcmBytes + hdr->pts_offset);
     const uint8_t *frameBase = vcmBytes + sizeof(vcam_vcm_header_t) +
                                (size_t)frameIdx * (size_t)hdr->frame_byte_size;
-    size_t yBytes = (size_t)hdr->width * (size_t)hdr->height;
-    const uint8_t *srcY  = frameBase;
-    const uint8_t *srcUV = frameBase + yBytes;
+    vcamd_publish_nv12_native(arena, frameBase, hdr->width, hdr->height, rotDeg, mirrorHoriz, ptsTable[frameIdx]);
+}
 
-    vcam_publish_nv12_transformed_to_shm(
-        arena, srcY, (size_t)hdr->width, srcUV, (size_t)hdr->width,
-        hdr->width, hdr->height, dstW, dstH,
-        rot, mirrorHoriz, ptsTable[frameIdx]
-    );
+static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
+                                       int ctrlTok,
+                                       NSString *ffmpegBin,
+                                       NSString *videoPath,
+                                       uint32_t reqW,
+                                       uint32_t reqH) {
+    uint32_t outW = 0, outH = 0;
+    vcam_fit_shm_dims(reqW, reqH, &outW, &outH);
+    uint64_t myGen = atomic_fetch_add_explicit(&gStreamGen, 1ULL, memory_order_acq_rel) + 1ULL;
+
+    /* Convert path to vroot path if running under RootHide .jbroot-* */
+    NSString *jbRoot = vcamd_jb_root();
+    NSString *ffInput = videoPath;
+    if ([jbRoot containsString:@".jbroot-"]) {
+        if ([videoPath hasPrefix:jbRoot]) {
+            ffInput = [videoPath substringFromIndex:jbRoot.length];
+        } else if (![videoPath hasPrefix:@"/rootfs/"]) {
+            ffInput = [@"/rootfs" stringByAppendingString:videoPath];
+        }
+    }
+
+    dispatch_async(gStreamQ, ^{
+        @autoreleasepool {
+            size_t frameBytes = (size_t)outW * (size_t)outH + (size_t)outW * (size_t)(outH / 2u);
+            uint8_t *readBuf = (uint8_t *)malloc(frameBytes);
+            if (!readBuf) {
+                atomic_store_explicit(&arena->media_state, VCAM_MEDIA_DECODE_ERR, memory_order_release);
+                return;
+            }
+
+            pthread_mutex_lock(&gStreamLock);
+            if (gLastRawBytes < frameBytes) {
+                uint8_t *nb = (uint8_t *)realloc(gLastRawFrame, frameBytes);
+                if (nb) {
+                    gLastRawFrame = nb;
+                    gLastRawBytes = frameBytes;
+                }
+            }
+            gLastRawW = outW;
+            gLastRawH = outH;
+            gLastRawValid = false;
+            gLastFfRot = -1;
+            pthread_mutex_unlock(&gStreamLock);
+
+            while (atomic_load_explicit(&gStreamGen, memory_order_acquire) == myGen) {
+                int pfd[2];
+                if (pipe(pfd) != 0) break;
+
+                posix_spawn_file_actions_t actions;
+                posix_spawn_file_actions_init(&actions);
+                posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
+                posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+                posix_spawn_file_actions_addclose(&actions, pfd[0]);
+                posix_spawn_file_actions_addclose(&actions, pfd[1]);
+
+                NSString *vfStr = [NSString stringWithFormat:@"scale=%u:%u:flags=lanczos:out_range=full", outW, outH];
+                char *argv[] = {
+                    (char *)ffmpegBin.fileSystemRepresentation,
+                    (char *)"-nostdin",
+                    (char *)"-v", (char *)"error",
+                    (char *)"-threads", (char *)"2",
+                    (char *)"-re",
+                    (char *)"-stream_loop", (char *)"-1",
+                    (char *)"-i", (char *)ffInput.fileSystemRepresentation,
+                    (char *)"-vf", (char *)vfStr.UTF8String,
+                    (char *)"-f", (char *)"rawvideo",
+                    (char *)"-pix_fmt", (char *)"nv12",
+                    (char *)"-",
+                    NULL
+                };
+
+                pid_t pid = 0;
+                int rc = posix_spawn(&pid, ffmpegBin.fileSystemRepresentation, &actions, NULL, argv, environ);
+                posix_spawn_file_actions_destroy(&actions);
+                close(pfd[1]);
+                if (rc != 0) {
+                    close(pfd[0]);
+                    atomic_store_explicit(&arena->media_state, VCAM_MEDIA_DECODE_ERR, memory_order_release);
+                    break;
+                }
+
+                /* Raise child ffmpeg Jetsam cap to 256 MB so 1080p/2.5K decoding never OOMs */
+                vcamd_raise_jetsam_limit_pid_mb(pid, 256u);
+
+                pthread_mutex_lock(&gStreamLock);
+                gFfPid = pid;
+                gFfStopped = false;
+                pthread_mutex_unlock(&gStreamLock);
+
+                uint64_t framesRead = 0;
+                while (atomic_load_explicit(&gStreamGen, memory_order_acquire) == myGen) {
+                    if (!vcamd_read_exact(pfd[0], readBuf, frameBytes)) break;
+                    if (atomic_load_explicit(&gStreamGen, memory_order_acquire) != myGen) break;
+
+                    uint64_t ctrl = 0;
+                    if (ctrlTok != NOTIFY_TOKEN_INVALID) notify_get_state(ctrlTok, &ctrl);
+                    int rotDeg = vcam_ctrl_rotation_deg(ctrl);
+                    bool mirror = (ctrl & VCAM_CTRL_MIRROR_HORIZ) != 0;
+
+                    pthread_mutex_lock(&gStreamLock);
+                    if (gLastRawFrame && gLastRawBytes >= frameBytes) {
+                        memcpy(gLastRawFrame, readBuf, frameBytes);
+                        gLastRawValid = true;
+                        gLastFfRot = rotDeg;
+                        gLastFfMirror = mirror;
+                    }
+                    pthread_mutex_unlock(&gStreamLock);
+
+                    vcamd_publish_nv12_native(arena, readBuf, outW, outH, rotDeg, mirror, vcamd_monotonic_ns());
+                    if (framesRead == 0) {
+                        atomic_store_explicit(&arena->media_state, VCAM_MEDIA_ACTIVE_VIDEO, memory_order_release);
+                    }
+                    framesRead++;
+                }
+
+                close(pfd[0]);
+                kill(pid, SIGCONT);
+                kill(pid, SIGKILL);
+                int status = 0;
+                (void)waitpid(pid, &status, 0);
+
+                pthread_mutex_lock(&gStreamLock);
+                if (gFfPid == pid) {
+                    gFfPid = 0;
+                    gFfStopped = false;
+                }
+                pthread_mutex_unlock(&gStreamLock);
+
+                if (atomic_load_explicit(&gStreamGen, memory_order_acquire) != myGen) break;
+                if (framesRead == 0) {
+                    atomic_store_explicit(&arena->media_state, VCAM_MEDIA_DECODE_ERR, memory_order_release);
+                    break;
+                }
+                usleep(200000);
+            }
+
+            free(readBuf);
+        }
+    });
 }
 
 int main(void) {
     @autoreleasepool {
         signal(SIGTERM, SIG_IGN);
         signal(SIGINT, SIG_IGN);
+        signal(SIGPIPE, SIG_IGN);
 
-        vcamd_raise_jetsam_limit_mb(256u);
+        vcamd_raise_jetsam_limit_pid_mb(getpid(), 256u);
 
         NSString *runDir = vcamd_run_directory();
         [[NSFileManager defaultManager] createDirectoryAtPath:runDir
@@ -131,6 +355,8 @@ int main(void) {
 
         vcam_shm_arena_t *arena = vcamd_open_shm_arena(runDir);
         if (!arena) return 1;
+
+        gStreamQ = dispatch_queue_create("com.tinysweet.vcamd.stream", DISPATCH_QUEUE_SERIAL);
 
         int ctrlTok = NOTIFY_TOKEN_INVALID;
         int reloadTok = NOTIFY_TOKEN_INVALID;
@@ -151,6 +377,7 @@ int main(void) {
 
         __block uint8_t *vcmMap = NULL;
         __block size_t vcmMapSize = 0;
+        __block bool isLiveStream = false;
         __block uint64_t mediaGen = 0;
         __block uint64_t lastPubGen = 0;
         __block uint32_t lastPubFrame = UINT32_MAX;
@@ -165,7 +392,9 @@ int main(void) {
 
         NSString *configPath = [runDir stringByAppendingPathComponent:@"active.plist"];
 
-        void (^unloadVcm)(void) = ^{
+        void (^unloadAll)(void) = ^{
+            vcamd_stop_ffmpeg_stream();
+            isLiveStream = false;
             if (vcmMap) {
                 munmap(vcmMap, vcmMapSize);
                 vcmMap = NULL;
@@ -174,11 +403,13 @@ int main(void) {
         };
 
         void (^reloadMedia)(void) = ^{
-            unloadVcm();
+            unloadAll();
             mediaGen++;
             lastPubFrame = UINT32_MAX;
             pausedElapsedNs = 0;
             clipStartNs = vcamd_monotonic_ns();
+            lastCamActivityNs = clipStartNs;
+            videoPausedForIdle = false;
 
             uint64_t ctrlNow = 0;
             if (ctrlTok != NOTIFY_TOKEN_INVALID) notify_get_state(ctrlTok, &ctrlNow);
@@ -187,14 +418,29 @@ int main(void) {
 
             NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:configPath];
             NSString *mediaFile = [cfg[@"mediaFile"] isKindOfClass:[NSString class]] ? cfg[@"mediaFile"] : @"";
+            NSString *modeStr = [cfg[@"mode"] isKindOfClass:[NSString class]] ? cfg[@"mode"] : @"vcm";
             NSString *mediaPath = @"";
             if (mediaFile.length > 0 &&
                 [mediaFile rangeOfString:@"/"].location == NSNotFound &&
                 [mediaFile rangeOfString:@".."].location == NSNotFound) {
                 mediaPath = [runDir stringByAppendingPathComponent:mediaFile];
             }
-            if (mediaPath.length == 0) {
+            if (mediaPath.length == 0 || access(mediaPath.fileSystemRepresentation, R_OK) != 0) {
                 atomic_store_explicit(&arena->media_state, VCAM_MEDIA_NO_FILE, memory_order_release);
+                return;
+            }
+
+            if ([modeStr isEqualToString:@"ffmpeg"]) {
+                NSString *ffmpegBin = vcamd_find_ffmpeg();
+                uint32_t reqW = [cfg[@"width"] respondsToSelector:@selector(unsignedIntValue)] ? [cfg[@"width"] unsignedIntValue] : 1080u;
+                uint32_t reqH = [cfg[@"height"] respondsToSelector:@selector(unsignedIntValue)] ? [cfg[@"height"] unsignedIntValue] : 1920u;
+                if (!ffmpegBin) {
+                    atomic_store_explicit(&arena->media_state, VCAM_MEDIA_DECODE_ERR, memory_order_release);
+                    return;
+                }
+                isLiveStream = true;
+                atomic_store_explicit(&arena->media_state, VCAM_MEDIA_LOADING, memory_order_release);
+                vcamd_launch_ffmpeg_stream(arena, ctrlTok, ffmpegBin, mediaPath, reqW, reqH);
                 return;
             }
 
@@ -243,14 +489,14 @@ int main(void) {
 
         gTermSrc = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(gTermSrc, ^{
-            unloadVcm();
+            unloadAll();
             atomic_store_explicit(&arena->writer_heartbeat_ms, 0, memory_order_release);
             munmap(arena, sizeof(vcam_shm_arena_t));
             _exit(0);
         });
         dispatch_resume(gTermSrc);
 
-        /* 60 Hz zero-codec mmap VCM pump with automatic camera-idle power gating */
+        /* 60 Hz heartbeat + control/idle supervisor + zero-codec VCM pump */
         gPumpTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         dispatch_source_set_timer(gPumpTimer, DISPATCH_TIME_NOW, NSEC_PER_SEC / 60, 1 * NSEC_PER_MSEC);
         dispatch_source_set_event_handler(gPumpTimer, ^{
@@ -265,11 +511,47 @@ int main(void) {
                     reloadMedia();
                 }
 
-                if (!vcmMap) return;
-
                 uint64_t ctrl = 0;
                 if (ctrlTok != NOTIFY_TOKEN_INVALID) notify_get_state(ctrlTok, &ctrl);
-                if ((ctrl & VCAM_CTRL_ENABLED) == 0 || (ctrl & VCAM_CTRL_PAUSED) != 0) {
+                bool enabled = (ctrl & VCAM_CTRL_ENABLED) != 0;
+                bool paused  = (ctrl & VCAM_CTRL_PAUSED) != 0;
+                bool mirror  = (ctrl & VCAM_CTRL_MIRROR_HORIZ) != 0;
+                int rotDeg   = vcam_ctrl_rotation_deg(ctrl);
+
+                uint32_t camSamples = vcamd_read_total_video_samples(diag2CapTok, diag2MsdTok);
+                if (camSamples != lastSeenCamSamples) {
+                    lastSeenCamSamples = camSamples;
+                    lastCamActivityNs = nowNs;
+                    if (videoPausedForIdle) {
+                        videoPausedForIdle = false;
+                        clipStartNs = (nowNs >= pausedElapsedNs) ? (nowNs - pausedElapsedNs) : nowNs;
+                    }
+                } else if (nowNs > lastCamActivityNs && (nowNs - lastCamActivityNs) > 3000000000ULL) {
+                    if (!videoPausedForIdle) {
+                        pausedElapsedNs = (nowNs >= clipStartNs) ? (nowNs - clipStartNs) : 0ULL;
+                        videoPausedForIdle = true;
+                    }
+                }
+
+                if (isLiveStream) {
+                    bool haltStream = (!enabled || paused || videoPausedForIdle);
+                    vcamd_set_ffmpeg_paused(haltStream);
+
+                    /* If user rotates/mirrors while paused or idle, immediately refresh last frame */
+                    pthread_mutex_lock(&gStreamLock);
+                    if (gLastRawValid && gLastRawFrame &&
+                        (gLastFfRot != rotDeg || gLastFfMirror != mirror)) {
+                        vcamd_publish_nv12_native(arena, gLastRawFrame, gLastRawW, gLastRawH, rotDeg, mirror, nowNs);
+                        gLastFfRot = rotDeg;
+                        gLastFfMirror = mirror;
+                    }
+                    pthread_mutex_unlock(&gStreamLock);
+                    return;
+                }
+
+                if (!vcmMap) return;
+
+                if (!enabled || paused) {
                     if (!wasHalted) {
                         pausedElapsedNs = (nowNs >= clipStartNs) ? (nowNs - clipStartNs) : 0ULL;
                         wasHalted = true;
@@ -281,33 +563,13 @@ int main(void) {
                     clipStartNs = (nowNs >= pausedElapsedNs) ? (nowNs - pausedElapsedNs) : nowNs;
                 }
 
-                bool mirror = (ctrl & VCAM_CTRL_MIRROR_HORIZ) != 0;
-                int rotDeg = vcam_ctrl_rotation_deg(ctrl);
-
                 const vcam_vcm_header_t *hdr = (const vcam_vcm_header_t *)(const void *)vcmMap;
                 uint32_t frameIdx = 0u;
-
                 if (hdr->frame_count > 1u) {
-                    uint32_t camSamples = vcamd_read_total_video_samples(diag2CapTok, diag2MsdTok);
-                    if (camSamples != lastSeenCamSamples) {
-                        lastSeenCamSamples = camSamples;
-                        lastCamActivityNs = nowNs;
-                        if (videoPausedForIdle) {
-                            videoPausedForIdle = false;
-                            clipStartNs = (nowNs >= pausedElapsedNs) ? (nowNs - pausedElapsedNs) : nowNs;
-                        }
-                    } else if (lastPubFrame != UINT32_MAX &&
-                               nowNs > lastCamActivityNs &&
-                               (nowNs - lastCamActivityNs) > 2500000000ULL) {
-                        if (!videoPausedForIdle) {
-                            pausedElapsedNs = (nowNs >= clipStartNs) ? (nowNs - clipStartNs) : 0ULL;
-                            videoPausedForIdle = true;
-                        }
-                        if (lastPubGen == mediaGen && lastPubRot == rotDeg && lastPubMirror == mirror) {
-                            return;
-                        }
+                    if (videoPausedForIdle && lastPubGen == mediaGen &&
+                        lastPubRot == rotDeg && lastPubMirror == mirror) {
+                        return;
                     }
-
                     uint64_t elapsedNs = (nowNs >= clipStartNs) ? (nowNs - clipStartNs) : 0ULL;
                     const uint64_t *ptsTable = (const uint64_t *)(const void *)(vcmMap + hdr->pts_offset);
                     frameIdx = vcam_vcm_select_frame(hdr, ptsTable, elapsedNs);
