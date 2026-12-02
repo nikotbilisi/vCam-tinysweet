@@ -30,9 +30,6 @@ env:
   THEOS_REPO: "https://github.com/roothide/theos.git"
   # Verified roothide/theos master HEAD commit SHA
   THEOS_COMMIT: "958fea4f779943505b15b93c88bb4db8d97b346d"
-  # Pinned LLVM 19.0.0 + cctools 1030 + ld64 956 + Procursus ldid toolchain for ubuntu-24.04
-  TOOLCHAIN_REPO: "L1ghtmann/llvm-project"
-  TOOLCHAIN_TAG: "main-update_3-eabca92"
   STRICT_CFLAGS: "-Wall -Wextra -Werror -Wno-unused-parameter -Wno-deprecated-declarations"
 
 jobs:
@@ -164,13 +161,13 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # 2. Build RootHide (arm64e) and Rootless (arm64 + arm64e) packages in parallel
-  #    on instant ubuntu-24.04 runners using pinned LLVM 19 iOS cross-toolchain
+  #    using real Apple Xcode Clang (required for arm64e ObjC PAC 0x6ae1/0xb5ab/0x61f8)
   # ---------------------------------------------------------------------------
   build:
     name: Build ${{ matrix.scheme }} DEB
     needs: lint-and-test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    runs-on: macos-15-intel
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -200,22 +197,30 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Linux build prerequisites
+      - name: Cache Homebrew bottles
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-macos15-intel-ldid-dpkg-make-v1
+
+      - name: Install build tools (ldid, dpkg, gnu-make)
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            fakeroot rsync perl libxml2 libtinfo6 dpkg-dev xz-utils
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew install ldid dpkg make
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
 
-      - name: Cache pinned RootHide Theos, LLVM 19 iOS Toolchain & verified SDK
+      - name: Cache pinned RootHide Theos & verified iPhoneOS SDK
         id: cache-theos
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/theos
-          key: theos-linux-${{ env.THEOS_COMMIT }}-tc-${{ env.TOOLCHAIN_TAG }}-sdk-${{ env.SDK_VERSION }}-${{ env.SDK_SHA256 }}
+          key: theos-${{ env.THEOS_COMMIT }}-sdk-${{ env.SDK_VERSION }}-${{ env.SDK_RELEASE_TAG }}-${{ env.SDK_SHA256 }}
 
-      - name: Setup pinned RootHide Theos, LLVM 19 iOS Toolchain & verified iPhoneOS ${{ env.SDK_VERSION }} SDK
+      - name: Setup pinned RootHide Theos & verified iPhoneOS ${{ env.SDK_VERSION }} SDK
         if: steps.cache-theos.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -228,30 +233,14 @@ jobs:
           test "$(git -C "$HOME/theos" rev-parse HEAD)" = "${THEOS_COMMIT}"
           git -C "$HOME/theos" submodule update --init --recursive --depth 1
 
-          mkdir -p "$HOME/theos/toolchain" "$HOME/theos/sdks"
-          TC_ARCHIVE="/tmp/iOSToolchain-x86_64.tar.xz"
-          curl -fL "https://github.com/${TOOLCHAIN_REPO}/releases/download/${TOOLCHAIN_TAG}/iOSToolchain-x86_64.tar.xz" \
-            -o "$TC_ARCHIVE"
-          tar -xf "$TC_ARCHIVE" -C "$HOME/theos/toolchain"
-          rm -f "$TC_ARCHIVE"
-          test -x "$HOME/theos/toolchain/linux/iphone/bin/clang"
-
+          mkdir -p "$HOME/theos/sdks"
           SDK_ARCHIVE="/tmp/sdk-${SDK_VERSION}.tar.xz"
           curl -fL "https://github.com/theos/sdks/releases/download/${SDK_RELEASE_TAG}/iPhoneOS${SDK_VERSION}.sdk.tar.xz" \
             -o "$SDK_ARCHIVE"
-          echo "${SDK_SHA256}  ${SDK_ARCHIVE}" | sha256sum -c -
+          echo "${SDK_SHA256}  ${SDK_ARCHIVE}" | shasum -a 256 -c -
           tar -xf "$SDK_ARCHIVE" -C "$HOME/theos/sdks"
           rm -f "$SDK_ARCHIVE"
           test -d "$HOME/theos/sdks/iPhoneOS${SDK_VERSION}.sdk"
-
-      - name: Expose iOS cross-toolchain bin on PATH
-        shell: bash
-        run: |
-          set -euo pipefail
-          TC_BIN="$HOME/theos/toolchain/linux/iphone/bin"
-          echo "$TC_BIN" >> "$GITHUB_PATH"
-          "$TC_BIN/clang" --version
-          test -x "$TC_BIN/ldid"
 
       - name: Build ${{ matrix.scheme }} DEB with strict -Werror flags
         shell: bash
@@ -268,12 +257,12 @@ jobs:
             ARCHS="${{ matrix.archs }}" \
             ADDITIONAL_CFLAGS="${STRICT_CFLAGS}" \
             ADDITIONAL_OBJCFLAGS="${STRICT_CFLAGS}" \
-            -j"$(nproc)"
+            -j"$(sysctl -n hw.ncpu)"
 
           DEB_SRC=$(find packages -maxdepth 1 -name '*.deb' | sort | head -n 1)
           test -f "$DEB_SRC"
           cp "$DEB_SRC" "dist/${{ matrix.out_name }}"
-          (cd dist && sha256sum "${{ matrix.out_name }}" > "${{ matrix.out_name }}.sha256")
+          (cd dist && shasum -a 256 "${{ matrix.out_name }}" > "${{ matrix.out_name }}.sha256")
 
       - name: Verify Mach-O slices, embedded ldid entitlements, thin-hook isolation & plists
         shell: bash
@@ -409,9 +398,74 @@ jobs:
           vcamd_bin = os.path.join(extract_dir, bin_rel_dir, "vcamd")
           vcam_app_bin = os.path.join(extract_dir, app_rel_dir, "VCam")
 
-          check_required_slices(vcam_dylib, required_slices)
+          def check_arm64e_objc_pac(path, is_fat, require_class_pac=False):
+              # Guard against non-Apple LLVM compilers that omit arm64e ObjC PAC (0x6ae1/0xb5ab/0x61f8)
+              with tempfile.TemporaryDirectory() as tmpdir:
+                  target = path
+                  if is_fat:
+                      target = os.path.join(tmpdir, "slice_arm64e")
+                      subprocess.check_call([LIPO_BIN, "-thin", "arm64e", path, "-output", target])
+                  buf = open(target, "rb").read()
+                  magic, cputype, cpusub, ftype, ncmds, sizeofcmds, flags, _ = struct.unpack("<8I", buf[:32])
+                  assert magic == 0xFEEDFACF and cputype == 0x0100000C and (cpusub & 0x80000000) != 0, (
+                      f"{path}: expected thin arm64e ptrauth Mach-O"
+                  )
+                  off = 32
+                  fix_off = 0
+                  for _ in range(ncmds):
+                      cmd, cmdsize = struct.unpack("<2I", buf[off:off + 8])
+                      if cmd == 0x80000034:
+                          fix_off, _ = struct.unpack("<2I", buf[off + 8:off + 16])
+                      off += cmdsize
+                  assert fix_off > 0, f"{path}: missing LC_DYLD_CHAINED_FIXUPS"
+                  fver, soff, ioff, syoff, icnt, ifmt, syfmt = struct.unpack("<7I", buf[fix_off:fix_off + 28])
+                  # Ensure ___NSArray0__ (broken upstream LLVM empty array symbol) is never imported
+                  pos = fix_off + ioff
+                  for _ in range(icnt):
+                      val = struct.unpack("<I", buf[pos:pos + 4])[0]
+                      pos += 4
+                      sym = buf[fix_off + syoff + (val >> 9):].split(b"\x00", 1)[0].decode("utf-8", "replace")
+                      if sym == "___NSArray0__":
+                          sys.exit(f"{path}: forbidden legacy symbol ___NSArray0__ imported (non-Apple Clang?)")
+                  seg_cnt = struct.unpack("<I", buf[fix_off + soff:fix_off + soff + 4])[0]
+                  seg_offs = struct.unpack(f"<{seg_cnt}I", buf[fix_off + soff + 4:fix_off + soff + 4 + 4 * seg_cnt])
+                  discs = set()
+                  for so in seg_offs:
+                      if not so:
+                          continue
+                      sz, psz, pfmt, seg_off, maxv, pcnt = struct.unpack("<IHHQIH", buf[fix_off + soff + so:fix_off + soff + so + 22])
+                      stride = 8 if pfmt == 12 else 4
+                      starts = struct.unpack(f"<{pcnt}H", buf[fix_off + soff + so + 22:fix_off + soff + so + 22 + 2 * pcnt])
+                      for pi, st in enumerate(starts):
+                          if st == 0xFFFF:
+                              continue
+                          p = seg_off + pi * psz + st
+                          while True:
+                              val = struct.unpack("<Q", buf[p:p + 8])[0]
+                              is_auth = (val >> 63) & 1
+                              nxt = (val >> 51) & 0x7FF
+                              if is_auth:
+                                  key = (val >> 49) & 3
+                                  addr_div = (val >> 48) & 1
+                                  div = (val >> 32) & 0xFFFF
+                                  discs.add((key, addr_div, div))
+                              if nxt == 0:
+                                  break
+                              p += nxt * stride
+                  assert (2, 1, 0x6AE1) in discs, f"{path}: missing arm64e ObjC ISA PAC (0x6ae1); got {sorted(discs)}"
+                  if require_class_pac:
+                      assert (2, 1, 0xB5AB) in discs, f"{path}: missing arm64e ObjC superclass PAC (0xb5ab)"
+                      assert (2, 1, 0x61F8) in discs, f"{path}: missing arm64e ObjC class_ro_t PAC (0x61f8)"
+                  print(f"{path} (arm64e): Apple ObjC PAC fixups verified ({len(discs)} distinct discriminators)")
+
+          vcam_fat = check_required_slices(vcam_dylib, required_slices)
           vcamd_fat = check_required_slices(vcamd_bin, required_slices)
           app_fat = check_required_slices(vcam_app_bin, required_slices)
+
+          if "arm64e" in required_slices:
+              check_arm64e_objc_pac(vcam_dylib, vcam_fat, require_class_pac=False)
+              check_arm64e_objc_pac(vcamd_bin, vcamd_fat, require_class_pac=False)
+              check_arm64e_objc_pac(vcam_app_bin, app_fat, require_class_pac=True)
 
           daemon_ent_keys = (
               "platform-application",
