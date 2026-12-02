@@ -582,13 +582,18 @@ static BOOL vcam_install_original_video_for_ffmpeg(NSString *tempVideoPath,
         }
     }
 
-    NSString *summary = [NSString stringWithFormat:@"Video Original (%ux%u · live stream)", outW, outH];
+    double nativeFps = (track.nominalFrameRate >= 1.0f && track.nominalFrameRate <= 120.0f)
+        ? (double)track.nominalFrameRate
+        : 30.0;
+    NSString *summary = [NSString stringWithFormat:@"Video Original (%ux%u @ %.0ffps · live stream)",
+                         outW, outH, nativeFps];
     NSString *cfgPath = [runDir stringByAppendingPathComponent:@"active.plist"];
     NSDictionary *cfg = @{
         @"mediaFile": fileName,
         @"mode": @"ffmpeg",
         @"width": @(outW),
         @"height": @(outH),
+        @"fps": @(nativeFps),
         @"summary": summary
     };
     if (![cfg writeToFile:cfgPath atomically:YES]) {
@@ -654,7 +659,7 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
             break;
         }
     }
-    bool downsampleFps = (srcNominalFps > targetFps + 1.0);
+    bool downsampleFps = (srcNominalFps > targetFps + 2.5);
 
     size_t frameBytes = (size_t)outW * (size_t)outH + (size_t)outW * (size_t)(outH / 2u);
     uint32_t maxFramesBySize = (uint32_t)(kMaxBytes / (uint64_t)frameBytes);
@@ -1203,8 +1208,9 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     if (self.isImporting) return;
     PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
     config.selectionLimit = 1;
-    /* Compatible mode instructs PhotosUIService to deliver standard JPEG/H.264 instead of raw HEIC */
-    config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCompatible;
+    /* Current mode delivers the untouched original video file (no iOS recompression/downscale).
+     * For photos, loadDataRepresentation requests UTTypeJPEG/PNG so HEIC still decodes cleanly. */
+    config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
     config.filter = [PHPickerFilter anyFilterMatchingSubfilters:@[
         PHPickerFilter.imagesFilter,
         PHPickerFilter.videosFilter
@@ -1494,11 +1500,14 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
             : @"Active media: none selected";
     }
 
+    NSString *ffFound = vcam_find_ffmpeg_path();
     self.diagLabel.text = [NSString stringWithFormat:
         @"Run dir: %@\n"
+        @"ffmpeg: %@\n"
         @"cameracaptured: hook=%@(try=%u) en=%@ shm=%@ fresh=%@ err=%u state=%@ %ux%u | ren=%u/%u (err=%u)\n"
         @"mediaserverd:   hook=%@(try=%u) en=%@ shm=%@ fresh=%@ err=%u state=%@ %ux%u | ren=%u/%u (err=%u)",
         vcam_app_run_dir(),
+        ffFound ? ffFound : @"NOT INSTALLED (fallback .vcm)",
         vcam_hook_state_label(cap1.hook_state), (unsigned)cap1.attempts,
         cap1.enabled ? @"ON" : @"OFF", cap1.shm_mapped ? @"OK" : @"NO",
         cap1.frame_fresh ? @"Y" : @"N", (unsigned)cap1.last_errno,

@@ -24,8 +24,8 @@ static dispatch_queue_t  gStreamQ   = nil;
 
 static pthread_mutex_t   gStreamLock    = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t  gStreamGen     = 0;
+static _Atomic bool      gStreamHalted  = false;
 static pid_t             gFfPid         = 0;
-static bool              gFfStopped     = false;
 static uint8_t          *gLastRawFrame  = NULL;
 static size_t            gLastRawBytes  = 0;
 static uint32_t          gLastRawW      = 0;
@@ -93,29 +93,15 @@ static bool vcamd_read_exact(int fd, void *buf, size_t len) {
 
 static void vcamd_stop_ffmpeg_stream(void) {
     atomic_fetch_add_explicit(&gStreamGen, 1ULL, memory_order_release);
+    atomic_store_explicit(&gStreamHalted, false, memory_order_release);
     pthread_mutex_lock(&gStreamLock);
     pid_t pid = gFfPid;
-    gFfStopped = false;
+    gFfPid = 0;
     gLastRawValid = false;
     pthread_mutex_unlock(&gStreamLock);
     if (pid > 0) {
-        kill(pid, SIGCONT);
         kill(pid, SIGKILL);
     }
-}
-
-static void vcamd_set_ffmpeg_paused(bool paused) {
-    pthread_mutex_lock(&gStreamLock);
-    if (gFfPid > 0 && gLastRawValid) {
-        if (paused && !gFfStopped) {
-            kill(gFfPid, SIGSTOP);
-            gFfStopped = true;
-        } else if (!paused && gFfStopped) {
-            kill(gFfPid, SIGCONT);
-            gFfStopped = false;
-        }
-    }
-    pthread_mutex_unlock(&gStreamLock);
 }
 
 static vcam_shm_arena_t *vcamd_open_shm_arena(NSString *runDir) {
@@ -195,9 +181,13 @@ static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
                                        NSString *ffmpegBin,
                                        NSString *videoPath,
                                        uint32_t reqW,
-                                       uint32_t reqH) {
+                                       uint32_t reqH,
+                                       double reqFps) {
     uint32_t outW = 0, outH = 0;
     vcam_fit_shm_dims(reqW, reqH, &outW, &outH);
+    if (!(reqFps >= 1.0 && reqFps <= 120.0)) reqFps = 30.0;
+    uint64_t framePeriodNs = (uint64_t)(1000000000.0 / reqFps);
+    if (framePeriodNs < 8000000ULL) framePeriodNs = 8000000ULL;
     uint64_t myGen = atomic_fetch_add_explicit(&gStreamGen, 1ULL, memory_order_acq_rel) + 1ULL;
 
     /* Convert path to vroot path if running under RootHide .jbroot-* */
@@ -245,15 +235,17 @@ static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
                 posix_spawn_file_actions_addclose(&actions, pfd[0]);
                 posix_spawn_file_actions_addclose(&actions, pfd[1]);
 
-                NSString *vfStr = [NSString stringWithFormat:@"scale=%u:%u:flags=lanczos:out_range=full", outW, outH];
+                /* Pipe backpressure + daemon monotonic pacing replaces -re/SIGSTOP:
+                 * 0% idle CPU, exact native FPS cadence, zero burst on camera resume. */
+                NSString *vfStr = [NSString stringWithFormat:@"scale=%u:%u:flags=fast_bilinear:out_range=full", outW, outH];
                 char *argv[] = {
                     (char *)ffmpegBin.fileSystemRepresentation,
                     (char *)"-nostdin",
                     (char *)"-v", (char *)"error",
-                    (char *)"-threads", (char *)"2",
-                    (char *)"-re",
+                    (char *)"-threads", (char *)"4",
                     (char *)"-stream_loop", (char *)"-1",
                     (char *)"-i", (char *)ffInput.fileSystemRepresentation,
+                    (char *)"-an", (char *)"-sn", (char *)"-dn",
                     (char *)"-vf", (char *)vfStr.UTF8String,
                     (char *)"-f", (char *)"rawvideo",
                     (char *)"-pix_fmt", (char *)"nv12",
@@ -276,13 +268,45 @@ static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
 
                 pthread_mutex_lock(&gStreamLock);
                 gFfPid = pid;
-                gFfStopped = false;
                 pthread_mutex_unlock(&gStreamLock);
 
                 uint64_t framesRead = 0;
+                uint64_t nextDueNs = 0;
                 while (atomic_load_explicit(&gStreamGen, memory_order_acquire) == myGen) {
+                    /* Once frame 0 is published, sleep cleanly while halted; ffmpeg blocks in pipe write at 0% CPU */
+                    if (framesRead > 0 && atomic_load_explicit(&gStreamHalted, memory_order_acquire)) {
+                        while (atomic_load_explicit(&gStreamGen, memory_order_acquire) == myGen &&
+                               atomic_load_explicit(&gStreamHalted, memory_order_acquire)) {
+                            usleep(15000);
+                        }
+                        if (atomic_load_explicit(&gStreamGen, memory_order_acquire) != myGen) break;
+                        nextDueNs = vcamd_monotonic_ns();
+                    }
+
                     if (!vcamd_read_exact(pfd[0], readBuf, frameBytes)) break;
                     if (atomic_load_explicit(&gStreamGen, memory_order_acquire) != myGen) break;
+
+                    if (framesRead > 0) {
+                        uint64_t nowNs = vcamd_monotonic_ns();
+                        while (nextDueNs > nowNs &&
+                               atomic_load_explicit(&gStreamGen, memory_order_acquire) == myGen &&
+                               !atomic_load_explicit(&gStreamHalted, memory_order_acquire)) {
+                            uint64_t waitNs = nextDueNs - nowNs;
+                            if (waitNs > 10000000ULL) waitNs = 10000000ULL;
+                            struct timespec ts;
+                            ts.tv_sec = (time_t)(waitNs / 1000000000ULL);
+                            ts.tv_nsec = (long)(waitNs % 1000000000ULL);
+                            nanosleep(&ts, NULL);
+                            nowNs = vcamd_monotonic_ns();
+                        }
+                        if (atomic_load_explicit(&gStreamGen, memory_order_acquire) != myGen) break;
+                        if (nowNs > nextDueNs + framePeriodNs * 2ULL) {
+                            nextDueNs = nowNs;
+                        }
+                        nextDueNs += framePeriodNs;
+                    } else {
+                        nextDueNs = vcamd_monotonic_ns() + framePeriodNs;
+                    }
 
                     uint64_t ctrl = 0;
                     if (ctrlTok != NOTIFY_TOKEN_INVALID) notify_get_state(ctrlTok, &ctrl);
@@ -306,7 +330,6 @@ static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
                 }
 
                 close(pfd[0]);
-                kill(pid, SIGCONT);
                 kill(pid, SIGKILL);
                 int status = 0;
                 (void)waitpid(pid, &status, 0);
@@ -314,7 +337,6 @@ static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
                 pthread_mutex_lock(&gStreamLock);
                 if (gFfPid == pid) {
                     gFfPid = 0;
-                    gFfStopped = false;
                 }
                 pthread_mutex_unlock(&gStreamLock);
 
@@ -434,13 +456,14 @@ int main(void) {
                 NSString *ffmpegBin = vcamd_find_ffmpeg();
                 uint32_t reqW = [cfg[@"width"] respondsToSelector:@selector(unsignedIntValue)] ? [cfg[@"width"] unsignedIntValue] : 1080u;
                 uint32_t reqH = [cfg[@"height"] respondsToSelector:@selector(unsignedIntValue)] ? [cfg[@"height"] unsignedIntValue] : 1920u;
+                double reqFps = [cfg[@"fps"] respondsToSelector:@selector(doubleValue)] ? [cfg[@"fps"] doubleValue] : 30.0;
                 if (!ffmpegBin) {
                     atomic_store_explicit(&arena->media_state, VCAM_MEDIA_DECODE_ERR, memory_order_release);
                     return;
                 }
                 isLiveStream = true;
                 atomic_store_explicit(&arena->media_state, VCAM_MEDIA_LOADING, memory_order_release);
-                vcamd_launch_ffmpeg_stream(arena, ctrlTok, ffmpegBin, mediaPath, reqW, reqH);
+                vcamd_launch_ffmpeg_stream(arena, ctrlTok, ffmpegBin, mediaPath, reqW, reqH, reqFps);
                 return;
             }
 
@@ -535,7 +558,7 @@ int main(void) {
 
                 if (isLiveStream) {
                     bool haltStream = (!enabled || paused || videoPausedForIdle);
-                    vcamd_set_ffmpeg_paused(haltStream);
+                    atomic_store_explicit(&gStreamHalted, haltStream, memory_order_release);
 
                     /* If user rotates/mirrors while paused or idle, immediately refresh last frame */
                     pthread_mutex_lock(&gStreamLock);

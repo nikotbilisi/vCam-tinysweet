@@ -391,6 +391,24 @@ static inline bool vcam_nv12_transform_to_planes(const uint8_t *src_y,  size_t s
     if (src_y_stride < src_w || src_uv_stride < src_w) return false;
 
     int rot = ((rotation_deg % 360) + 360) % 360;
+    if (rot == 0 && !mirror_horiz && src_w == dst_w && src_h == dst_h) {
+        if (src_y_stride == dst_w) {
+            memcpy(dst_y, src_y, (size_t)dst_w * (size_t)dst_h);
+        } else {
+            for (uint32_t y = 0; y < dst_h; y++) {
+                memcpy(dst_y + (size_t)y * dst_w, src_y + (size_t)y * src_y_stride, dst_w);
+            }
+        }
+        uint32_t uv_h = dst_h / 2u;
+        if (src_uv_stride == dst_w) {
+            memcpy(dst_uv, src_uv, (size_t)dst_w * (size_t)uv_h);
+        } else {
+            for (uint32_t y = 0; y < uv_h; y++) {
+                memcpy(dst_uv + (size_t)y * dst_w, src_uv + (size_t)y * src_uv_stride, dst_w);
+            }
+        }
+        return true;
+    }
     uint32_t rot_w = (rot == 90 || rot == 270) ? src_h : src_w;
     uint32_t rot_h = (rot == 90 || rot == 270) ? src_w : src_h;
 
