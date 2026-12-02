@@ -391,9 +391,16 @@ jobs:
           check_embedded_entitlements(vcam_app_bin, app_fat, required_slices, req_ent_keys)
 
           vcamd_otool = subprocess.check_output(["otool", "-L", vcamd_bin], text=True)
-          for forbidden_daemon in ("CoreImage.framework", "OpenGLES.framework", "UIKit.framework"):
+          for forbidden_daemon in (
+              "CoreImage.framework",
+              "OpenGLES.framework",
+              "UIKit.framework",
+              "AVFoundation.framework",
+              "VideoToolbox.framework",
+              "ImageIO.framework",
+          ):
               if forbidden_daemon in vcamd_otool:
-                  sys.exit(f"vcamd links {forbidden_daemon}; headless daemon must not link GPU/UI frameworks!")
+                  sys.exit(f"vcamd links {forbidden_daemon}; zero-codec headless daemon must not link GPU/media XPC frameworks!")
           assert not os.path.exists(os.path.join(dylib_base, "vcam_menu.dylib")), (
               "SpringBoard injection dylib should not be present!"
           )

@@ -27,6 +27,12 @@ extern "C" {
 #define VCAM_CTRL_ENABLED         (1ULL << 0)
 #define VCAM_CTRL_PAUSED          (1ULL << 1)
 #define VCAM_CTRL_MIRROR_HORIZ    (1ULL << 2)
+#define VCAM_CTRL_ROT_SHIFT       3u
+#define VCAM_CTRL_ROT_MASK        (3ULL << VCAM_CTRL_ROT_SHIFT) /* 0=0, 1=90, 2=180, 3=270 */
+
+static inline int vcam_ctrl_rotation_deg(uint64_t ctrl) {
+    return (int)(((ctrl & VCAM_CTRL_ROT_MASK) >> VCAM_CTRL_ROT_SHIFT) * 90ULL);
+}
 
 /* Hook states (bits 0..3 of diag1) */
 typedef enum {
@@ -51,24 +57,6 @@ typedef enum {
 
 /* --------------------------------------------------------------------------
  * 2. Lock-free 64-bit notifyd telemetry packing (zero bit-overlap verified)
- *
- * diag1 layout (64 bits):
- *   [ 3: 0] hook_state   (4 bits)
- *   [ 9: 4] attempts     (6 bits, 0..63)
- *   [10:10] enabled      (1 bit)
- *   [11:11] shm_mapped   (1 bit)
- *   [12:12] frame_fresh  (1 bit)
- *   [20:13] last_errno   (8 bits, 0..255)
- *   [24:21] media_state  (4 bits)
- *   [35:25] reserved     (11 bits)
- *   [49:36] cam_width    (14 bits, 0..16383)
- *   [63:50] cam_height   (14 bits, 0..16383)
- *
- * diag2 layout (64 bits):
- *   [19: 0] all_samples   (20 bits, clamped 0xFFFFF)
- *   [39:20] video_samples (20 bits, clamped 0xFFFFF)
- *   [59:40] rendered_ok   (20 bits, clamped 0xFFFFF)
- *   [63:60] render_errors (4 bits,  clamped 0xF)
  * -------------------------------------------------------------------------- */
 typedef struct {
     uint8_t  hook_state;
@@ -145,7 +133,7 @@ static inline vcam_diag2_t vcam_unpack_diag2(uint64_t raw) {
 }
 
 /* --------------------------------------------------------------------------
- * 3. Monotonic PTS frame selector (handles VFR iPhone video + seamless loops)
+ * 3. Monotonic PTS frame selectors (handles VFR iPhone video + seamless loops)
  * -------------------------------------------------------------------------- */
 static inline size_t vcam_pts_select_index(const double *pts_sec,
                                            size_t n_frames,
@@ -211,6 +199,66 @@ typedef struct {
 _Static_assert(sizeof(vcam_shm_slot_t) % 8 == 0, "vcam_shm_slot_t must remain 8-byte aligned");
 _Static_assert(sizeof(vcam_shm_arena_t) % 8 == 0, "vcam_shm_arena_t must remain 8-byte aligned");
 
+/* --------------------------------------------------------------------------
+ * 5. Pre-decoded NV12 container (.vcm) produced by foreground VCam.app
+ *    and mmap-played by zero-codec headless vcamd (zero Apple media XPC in daemon)
+ * -------------------------------------------------------------------------- */
+#define VCAM_VCM_MAGIC       0x5643414D46524D31ULL /* "VCAMFRM1" */
+#define VCAM_VCM_MAX_FRAMES  4096u
+
+typedef struct {
+    uint64_t magic;
+    uint32_t width;
+    uint32_t height;
+    uint32_t frame_count;
+    uint32_t is_video;
+    uint64_t duration_ns;
+    uint64_t frame_byte_size;
+    uint64_t pts_offset;      /* 8-byte aligned offset to uint64_t pts_ns[frame_count] */
+} vcam_vcm_header_t;
+
+_Static_assert(sizeof(vcam_vcm_header_t) == 48, "vcam_vcm_header_t must remain 48 bytes");
+
+static inline bool vcam_vcm_validate(const void *data, size_t file_size) {
+    if (!data || file_size < sizeof(vcam_vcm_header_t)) return false;
+    const vcam_vcm_header_t *hdr = (const vcam_vcm_header_t *)data;
+    if (hdr->magic != VCAM_VCM_MAGIC) return false;
+    if (hdr->width < 2u || hdr->height < 2u || (hdr->width & 1u) != 0 || (hdr->height & 1u) != 0) return false;
+    if (hdr->width > VCAM_MAX_WIDTH || hdr->height > VCAM_MAX_HEIGHT) return false;
+    if (hdr->frame_count < 1u || hdr->frame_count > VCAM_VCM_MAX_FRAMES) return false;
+
+    uint64_t expected_frame_bytes = (uint64_t)hdr->width * (uint64_t)hdr->height +
+                                    (uint64_t)hdr->width * (uint64_t)(hdr->height / 2u);
+    if (hdr->frame_byte_size != expected_frame_bytes) return false;
+
+    uint64_t frames_bytes = (uint64_t)hdr->frame_count * expected_frame_bytes;
+    uint64_t min_pts_off = (uint64_t)sizeof(vcam_vcm_header_t) + frames_bytes;
+    if (hdr->pts_offset < min_pts_off || (hdr->pts_offset & 7ULL) != 0) return false;
+
+    uint64_t pts_bytes = (uint64_t)hdr->frame_count * (uint64_t)sizeof(uint64_t);
+    if (hdr->pts_offset > (uint64_t)file_size || pts_bytes > (uint64_t)file_size - hdr->pts_offset) return false;
+    return true;
+}
+
+static inline uint32_t vcam_vcm_select_frame(const vcam_vcm_header_t *hdr,
+                                             const uint64_t *pts_ns,
+                                             uint64_t elapsed_ns) {
+    if (!hdr || !pts_ns || hdr->frame_count <= 1u || hdr->duration_ns == 0) return 0u;
+    uint64_t target = elapsed_ns % hdr->duration_ns;
+    if (target < pts_ns[0]) return 0u;
+    uint32_t lo = 0u;
+    uint32_t hi = hdr->frame_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2u;
+        if (pts_ns[mid] <= target) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo > 0u ? lo - 1u : 0u;
+}
+
 static inline bool vcam_heartbeat_is_fresh(uint64_t hb_ms, uint64_t now_ms, uint64_t ttl_ms) {
     return hb_ms > 0 && now_ms >= hb_ms && (now_ms - hb_ms) <= ttl_ms;
 }
@@ -251,7 +299,46 @@ static inline void vcam_fit_shm_dims(uint32_t cam_w, uint32_t cam_h, uint32_t *o
     if (out_h) *out_h = h;
 }
 
-/* Headless-safe pure C11 BGRA -> full-range NV12 ('420f') publisher (zero GPU/CoreImage) */
+/* Pure C11 BGRA -> tightly packed full-range NV12 ('420f') buffer conversion */
+static inline void vcam_bgra_to_nv12_planes(const uint8_t *bgra,
+                                            size_t bgra_stride,
+                                            uint32_t width,
+                                            uint32_t height,
+                                            uint8_t *dst_y,
+                                            uint8_t *dst_uv) {
+    if (!bgra || !dst_y || !dst_uv) return;
+    width  &= ~1u;
+    height &= ~1u;
+    if (width < 2u || height < 2u || bgra_stride < (size_t)width * 4u) return;
+
+    for (uint32_t y = 0; y < height; y++) {
+        const uint8_t *srow = bgra + (size_t)y * bgra_stride;
+        uint8_t *ydst = dst_y + (size_t)y * width;
+        for (uint32_t x = 0; x < width; x++) {
+            int b = srow[x * 4u + 0u];
+            int g = srow[x * 4u + 1u];
+            int r = srow[x * 4u + 2u];
+            ydst[x] = vcam_clamp_u8((77 * r + 150 * g + 29 * b + 128) >> 8);
+        }
+    }
+
+    for (uint32_t y = 0; y < height; y += 2u) {
+        const uint8_t *r0 = bgra + (size_t)y * bgra_stride;
+        const uint8_t *r1 = bgra + (size_t)(y + 1u) * bgra_stride;
+        uint8_t *uvdst = dst_uv + (size_t)(y / 2u) * width;
+        for (uint32_t x = 0; x < width; x += 2u) {
+            size_t o0 = (size_t)x * 4u;
+            size_t o1 = (size_t)(x + 1u) * 4u;
+            int b = (r0[o0 + 0] + r0[o1 + 0] + r1[o0 + 0] + r1[o1 + 0] + 2) >> 2;
+            int g = (r0[o0 + 1] + r0[o1 + 1] + r1[o0 + 1] + r1[o1 + 1] + 2) >> 2;
+            int r = (r0[o0 + 2] + r0[o1 + 2] + r1[o0 + 2] + r1[o1 + 2] + 2) >> 2;
+            uvdst[x]      = vcam_clamp_u8(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128);
+            uvdst[x + 1u] = vcam_clamp_u8(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128);
+        }
+    }
+}
+
+/* Headless-safe pure C11 BGRA -> full-range NV12 ('420f') publisher */
 static inline void vcam_publish_bgra_to_shm(vcam_shm_arena_t *arena,
                                             const uint8_t *bgra,
                                             size_t bgra_stride,
@@ -278,53 +365,29 @@ static inline void vcam_publish_bgra_to_shm(vcam_shm_arena_t *arena,
     slot->uv_stride = width;
     slot->pts_ns    = pts_ns;
 
-    for (uint32_t y = 0; y < height; y++) {
-        const uint8_t *srow = bgra + (size_t)y * bgra_stride;
-        uint8_t *ydst = slot->y_plane + (size_t)y * width;
-        for (uint32_t x = 0; x < width; x++) {
-            int b = srow[x * 4u + 0u];
-            int g = srow[x * 4u + 1u];
-            int r = srow[x * 4u + 2u];
-            ydst[x] = vcam_clamp_u8((77 * r + 150 * g + 29 * b + 128) >> 8);
-        }
-    }
-
-    for (uint32_t y = 0; y < height; y += 2u) {
-        const uint8_t *r0 = bgra + (size_t)y * bgra_stride;
-        const uint8_t *r1 = bgra + (size_t)(y + 1u) * bgra_stride;
-        uint8_t *uvdst = slot->uv_plane + (size_t)(y / 2u) * width;
-        for (uint32_t x = 0; x < width; x += 2u) {
-            size_t o0 = (size_t)x * 4u;
-            size_t o1 = (size_t)(x + 1u) * 4u;
-            int b = (r0[o0 + 0] + r0[o1 + 0] + r1[o0 + 0] + r1[o1 + 0] + 2) >> 2;
-            int g = (r0[o0 + 1] + r0[o1 + 1] + r1[o0 + 1] + r1[o1 + 1] + 2) >> 2;
-            int r = (r0[o0 + 2] + r0[o1 + 2] + r1[o0 + 2] + r1[o1 + 2] + 2) >> 2;
-            uvdst[x]      = vcam_clamp_u8(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128);
-            uvdst[x + 1u] = vcam_clamp_u8(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128);
-        }
-    }
+    vcam_bgra_to_nv12_planes(bgra, bgra_stride, width, height, slot->y_plane, slot->uv_plane);
 
     atomic_store_explicit(&slot->seq, odd_seq + 1ULL, memory_order_release);
     atomic_store_explicit(&arena->active_slot, next_idx, memory_order_release);
 }
 
-/* Headless-safe LUT-accelerated NV12 ('420f') aspect-fill rotator/scaler/mirror into shm */
-static inline void vcam_publish_nv12_transformed_to_shm(vcam_shm_arena_t *arena,
-                                                        const uint8_t *src_y,  size_t src_y_stride,
-                                                        const uint8_t *src_uv, size_t src_uv_stride,
-                                                        uint32_t src_w,        uint32_t src_h,
-                                                        uint32_t dst_w,        uint32_t dst_h,
-                                                        int rotation_deg,      bool mirror_horiz,
-                                                        uint64_t pts_ns) {
-    if (!arena || !src_y || !src_uv) return;
+/* Pure C11 LUT-accelerated NV12 aspect-fill rotator/scaler/mirror into packed NV12 planes */
+static inline bool vcam_nv12_transform_to_planes(const uint8_t *src_y,  size_t src_y_stride,
+                                                 const uint8_t *src_uv, size_t src_uv_stride,
+                                                 uint32_t src_w,        uint32_t src_h,
+                                                 uint8_t *dst_y,        uint8_t *dst_uv,
+                                                 uint32_t dst_w,        uint32_t dst_h,
+                                                 int rotation_deg,      bool mirror_horiz) {
+    if (!src_y || !src_uv || !dst_y || !dst_uv) return false;
     src_w &= ~1u;
     src_h &= ~1u;
-    vcam_fit_shm_dims(dst_w, dst_h, &dst_w, &dst_h);
-    if (src_w < 2 || src_h < 2 || dst_w < 2 || dst_h < 2 ||
+    dst_w &= ~1u;
+    dst_h &= ~1u;
+    if (src_w < 2u || src_h < 2u || dst_w < 2u || dst_h < 2u ||
         dst_w > VCAM_MAX_WIDTH || dst_h > VCAM_MAX_HEIGHT) {
-        return;
+        return false;
     }
-    if (src_y_stride < src_w || src_uv_stride < src_w) return;
+    if (src_y_stride < src_w || src_uv_stride < src_w) return false;
 
     int rot = ((rotation_deg % 360) + 360) % 360;
     uint32_t rot_w = (rot == 90 || rot == 270) ? src_h : src_w;
@@ -358,23 +421,9 @@ static inline void vcam_publish_nv12_transformed_to_shm(vcam_shm_arena_t *arena,
         ry_lut[dy] = ry < rot_h ? ry : (rot_h - 1u);
     }
 
-    uint32_t cur_slot = atomic_load_explicit(&arena->active_slot, memory_order_relaxed);
-    uint32_t next_idx = (cur_slot + 1u) % VCAM_SHM_SLOTS;
-    vcam_shm_slot_t *slot = &arena->slots[next_idx];
-
-    uint64_t prev_seq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
-    uint64_t odd_seq = (prev_seq & ~1ULL) + 1ULL;
-    atomic_store_explicit(&slot->seq, odd_seq, memory_order_release);
-
-    slot->width     = dst_w;
-    slot->height    = dst_h;
-    slot->y_stride  = dst_w;
-    slot->uv_stride = dst_w;
-    slot->pts_ns    = pts_ns;
-
     for (uint32_t dy = 0; dy < dst_h; dy++) {
         uint32_t ry = ry_lut[dy];
-        uint8_t *ydst = slot->y_plane + (size_t)dy * dst_w;
+        uint8_t *ydst = dst_y + (size_t)dy * dst_w;
         if (rot == 0) {
             const uint8_t *srow = src_y + (size_t)ry * src_y_stride;
             for (uint32_t dx = 0; dx < dst_w; dx++) ydst[dx] = srow[rx_lut[dx]];
@@ -398,7 +447,7 @@ static inline void vcam_publish_nv12_transformed_to_shm(vcam_shm_arena_t *arena,
 
     for (uint32_t dy = 0; dy < dst_h; dy += 2u) {
         uint32_t ry = ry_lut[dy];
-        uint8_t *uvdst = slot->uv_plane + (size_t)(dy / 2u) * dst_w;
+        uint8_t *uvdst = dst_uv + (size_t)(dy / 2u) * dst_w;
         for (uint32_t dx = 0; dx < dst_w; dx += 2u) {
             uint32_t rx = rx_lut[dx];
             uint32_t sx, sy;
@@ -411,12 +460,48 @@ static inline void vcam_publish_nv12_transformed_to_shm(vcam_shm_arena_t *arena,
             uvdst[dx + 1u] = uvp[1];
         }
     }
-
-    atomic_store_explicit(&slot->seq, odd_seq + 1ULL, memory_order_release);
-    atomic_store_explicit(&arena->active_slot, next_idx, memory_order_release);
+    return true;
 }
 
-/* Tear-free 8-bit NV12 ('420f'/'420v') reader with dimension-transition scaling */
+/* Headless-safe LUT-accelerated NV12 ('420f') aspect-fill rotator/scaler/mirror into shm */
+static inline void vcam_publish_nv12_transformed_to_shm(vcam_shm_arena_t *arena,
+                                                        const uint8_t *src_y,  size_t src_y_stride,
+                                                        const uint8_t *src_uv, size_t src_uv_stride,
+                                                        uint32_t src_w,        uint32_t src_h,
+                                                        uint32_t dst_w,        uint32_t dst_h,
+                                                        int rotation_deg,      bool mirror_horiz,
+                                                        uint64_t pts_ns) {
+    if (!arena || !src_y || !src_uv) return;
+    src_w &= ~1u;
+    src_h &= ~1u;
+    vcam_fit_shm_dims(dst_w, dst_h, &dst_w, &dst_h);
+    if (src_w < 2u || src_h < 2u || src_y_stride < src_w || src_uv_stride < src_w) return;
+
+    uint32_t cur_slot = atomic_load_explicit(&arena->active_slot, memory_order_relaxed);
+    uint32_t next_idx = (cur_slot + 1u) % VCAM_SHM_SLOTS;
+    vcam_shm_slot_t *slot = &arena->slots[next_idx];
+
+    uint64_t prev_seq = atomic_load_explicit(&slot->seq, memory_order_relaxed);
+    uint64_t odd_seq = (prev_seq & ~1ULL) + 1ULL;
+    atomic_store_explicit(&slot->seq, odd_seq, memory_order_release);
+
+    slot->width     = dst_w;
+    slot->height    = dst_h;
+    slot->y_stride  = dst_w;
+    slot->uv_stride = dst_w;
+    slot->pts_ns    = pts_ns;
+
+    if (vcam_nv12_transform_to_planes(src_y, src_y_stride, src_uv, src_uv_stride,
+                                      src_w, src_h, slot->y_plane, slot->uv_plane,
+                                      dst_w, dst_h, rotation_deg, mirror_horiz)) {
+        atomic_store_explicit(&slot->seq, odd_seq + 1ULL, memory_order_release);
+        atomic_store_explicit(&arena->active_slot, next_idx, memory_order_release);
+    } else {
+        atomic_store_explicit(&slot->seq, prev_seq, memory_order_release);
+    }
+}
+
+/* Tear-free 8-bit NV12 ('420f'/'420v') reader with fast fixed-point scaling */
 static inline bool vcam_shm_copy_nv12_to_planes(const vcam_shm_arena_t *arena,
                                                 uint8_t *dst_y,  size_t dst_y_stride,
                                                 uint8_t *dst_uv, size_t dst_uv_stride,

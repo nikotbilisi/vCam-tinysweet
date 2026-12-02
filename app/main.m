@@ -1,10 +1,19 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <math.h>
 #import <notify.h>
+#import <stdlib.h>
 #import <sys/stat.h>
 #import <time.h>
+#import <unistd.h>
 
 #include "vcam_abi.h"
 
@@ -52,6 +61,591 @@ static NSString *vcam_media_state_label(uint8_t state) {
     }
 }
 
+static int vcam_rotation_deg_from_transform(CGAffineTransform t) {
+    const double kPi = 3.14159265358979323846;
+    double rad = atan2(t.b, t.a);
+    int deg = (int)llround(rad * (180.0 / kPi));
+    deg = ((deg % 360) + 360) % 360;
+    if (deg >= 45 && deg < 135)  return 90;
+    if (deg >= 135 && deg < 225) return 180;
+    if (deg >= 225 && deg < 315) return 270;
+    return 0;
+}
+
+static bool vcam_write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t rem = len;
+    while (rem > 0) {
+        ssize_t n = write(fd, p, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p += (size_t)n;
+        rem -= (size_t)n;
+    }
+    return true;
+}
+
+static void vcam_fit_even_box(uint32_t srcW, uint32_t srcH, uint32_t maxSide, uint32_t *outW, uint32_t *outH) {
+    if (srcW < 2u || srcH < 2u) {
+        *outW = 720u;
+        *outH = 1280u;
+        return;
+    }
+    uint32_t w = srcW;
+    uint32_t h = srcH;
+    if (w > maxSide || h > maxSide) {
+        if (w >= h) {
+            h = (uint32_t)(((uint64_t)h * (uint64_t)maxSide) / (uint64_t)w);
+            w = maxSide;
+        } else {
+            w = (uint32_t)(((uint64_t)w * (uint64_t)maxSide) / (uint64_t)h);
+            h = maxSide;
+        }
+    }
+    w &= ~1u;
+    h &= ~1u;
+    if (w < 16u) w = 16u;
+    if (h < 16u) h = 16u;
+    if (w > VCAM_MAX_WIDTH)  w = VCAM_MAX_WIDTH;
+    if (h > VCAM_MAX_HEIGHT) h = VCAM_MAX_HEIGHT;
+    *outW = w;
+    *outH = h;
+}
+
+static bool vcam_bgra_has_nonzero(const uint8_t *bgra, size_t stride, uint32_t w, uint32_t h) {
+    uint32_t stepY = h > 32u ? (h / 32u) : 1u;
+    uint32_t stepX = w > 32u ? (w / 32u) : 1u;
+    for (uint32_t y = 0; y < h; y += stepY) {
+        const uint8_t *row = bgra + (size_t)y * stride;
+        for (uint32_t x = 0; x < w; x += stepX) {
+            if ((row[x * 4u + 0u] | row[x * 4u + 1u] | row[x * 4u + 2u]) != 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool vcam_render_cgimage_to_nv12(CGImageRef cgImg,
+                                        uint32_t outW,
+                                        uint32_t outH,
+                                        uint8_t *nv12Out,
+                                        bool *outNonZero) {
+    if (!cgImg || !nv12Out || outW < 2u || outH < 2u) return false;
+    size_t stride = (size_t)outW * 4u;
+    uint8_t *bgra = (uint8_t *)calloc(outH, stride);
+    if (!bgra) return false;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        bgra, outW, outH, 8, stride, cs,
+        (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        free(bgra);
+        return false;
+    }
+
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)outW, (CGFloat)outH), cgImg);
+    CGContextRelease(ctx);
+
+    if (outNonZero) *outNonZero = vcam_bgra_has_nonzero(bgra, stride, outW, outH);
+    vcam_bgra_to_nv12_planes(bgra, stride, outW, outH, nv12Out, nv12Out + (size_t)outW * (size_t)outH);
+    free(bgra);
+    return true;
+}
+
+static UIImage *vcam_make_preview_from_nv12(const uint8_t *nv12, uint32_t w, uint32_t h) {
+    if (!nv12 || w < 2u || h < 2u) return nil;
+    uint32_t pw = 0, ph = 0;
+    vcam_fit_even_box(w, h, 480u, &pw, &ph);
+    size_t stride = (size_t)pw * 4u;
+    uint8_t *bgra = (uint8_t *)calloc(ph, stride);
+    if (!bgra) return nil;
+
+    const uint8_t *yPlane = nv12;
+    const uint8_t *uvPlane = nv12 + (size_t)w * (size_t)h;
+    for (uint32_t py = 0; py < ph; py++) {
+        uint32_t sy = (uint32_t)(((uint64_t)py * h) / ph);
+        uint8_t *drow = bgra + (size_t)py * stride;
+        const uint8_t *yrow = yPlane + (size_t)sy * w;
+        const uint8_t *uvrow = uvPlane + (size_t)(sy / 2u) * w;
+        for (uint32_t px = 0; px < pw; px++) {
+            uint32_t sx = (uint32_t)(((uint64_t)px * w) / pw);
+            int yv = (int)yrow[sx];
+            int cb = (int)uvrow[sx & ~1u] - 128;
+            int cr = (int)uvrow[(sx & ~1u) + 1u] - 128;
+            int r = yv + ((359 * cr) >> 8);
+            int g = yv - ((88 * cb + 183 * cr) >> 8);
+            int b = yv + ((454 * cb) >> 8);
+            drow[px * 4u + 0u] = vcam_clamp_u8(b);
+            drow[px * 4u + 1u] = vcam_clamp_u8(g);
+            drow[px * 4u + 2u] = vcam_clamp_u8(r);
+            drow[px * 4u + 3u] = 255u;
+        }
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(
+        bgra, pw, ph, 8, stride, cs,
+        (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little
+    );
+    CGColorSpaceRelease(cs);
+    UIImage *result = nil;
+    if (ctx) {
+        CGImageRef cg = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (cg) {
+            result = [UIImage imageWithCGImage:cg];
+            CGImageRelease(cg);
+        }
+    }
+    free(bgra);
+    return result;
+}
+
+static BOOL vcam_finalize_vcm_and_config(NSString *runDir,
+                                         NSString *tmpVcmPath,
+                                         NSString *summary,
+                                         UIImage *previewImg,
+                                         NSError **outErr) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *finalVcmPath = [runDir stringByAppendingPathComponent:@"selected.vcm"];
+    chmod(tmpVcmPath.fileSystemRepresentation, 0644);
+
+    if (rename(tmpVcmPath.fileSystemRepresentation, finalVcmPath.fileSystemRepresentation) != 0) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{
+                NSLocalizedDescriptionKey: @"Failed to atomically install selected.vcm"
+            }];
+        }
+        return NO;
+    }
+
+    /* Clean up stale legacy selected.* files (e.g. selected.mov / selected.heic) */
+    for (NSString *entry in ([fm contentsOfDirectoryAtPath:runDir error:nil] ?: @[])) {
+        if ([entry hasPrefix:@"selected."] && ![entry isEqualToString:@"selected.vcm"]) {
+            [fm removeItemAtPath:[runDir stringByAppendingPathComponent:entry] error:nil];
+        }
+    }
+
+    NSString *previewPath = [runDir stringByAppendingPathComponent:@"preview.jpg"];
+    if (previewImg) {
+        NSData *jpg = UIImageJPEGRepresentation(previewImg, 0.85);
+        if (jpg && [jpg writeToFile:previewPath atomically:YES]) {
+            chmod(previewPath.fileSystemRepresentation, 0644);
+        }
+    } else {
+        [fm removeItemAtPath:previewPath error:nil];
+    }
+
+    NSString *cfgPath = [runDir stringByAppendingPathComponent:@"active.plist"];
+    NSDictionary *cfg = @{
+        @"mediaFile": @"selected.vcm",
+        @"summary": summary ?: @"selected.vcm"
+    };
+    if (![cfg writeToFile:cfgPath atomically:YES]) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:2 userInfo:@{
+                NSLocalizedDescriptionKey: @"Failed to write active.plist"
+            }];
+        }
+        return NO;
+    }
+    chmod(cfgPath.fileSystemRepresentation, 0644);
+    return YES;
+}
+
+static BOOL vcam_write_vcm_from_uiimage(UIImage *image,
+                                        NSString *runDir,
+                                        NSString **outSummary,
+                                        UIImage **outPreview,
+                                        NSError **outErr) {
+    if (!image || image.size.width < 2.0 || image.size.height < 2.0) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:10 userInfo:@{
+                NSLocalizedDescriptionKey: @"Selected image could not be decoded."
+            }];
+        }
+        return NO;
+    }
+
+    uint32_t srcW = (uint32_t)llround(image.size.width * image.scale);
+    uint32_t srcH = (uint32_t)llround(image.size.height * image.scale);
+    uint32_t outW = 0, outH = 0;
+    vcam_fit_even_box(srcW, srcH, 1920u, &outW, &outH);
+
+    /* Normalize orientation + Display P3/HEIC -> standard 8-bit sRGB UIImage in foreground UIKit */
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    fmt.preferredRange = UIGraphicsImageRendererFormatRangeStandard;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(outW, outH) format:fmt];
+    UIImage *normalized = [renderer imageWithActions:^(UIGraphicsImageRendererContext *rctx) {
+        (void)rctx;
+        [image drawInRect:CGRectMake(0.0, 0.0, (CGFloat)outW, (CGFloat)outH)];
+    }];
+
+    CGImageRef cgImg = normalized.CGImage;
+    size_t frameBytes = (size_t)outW * (size_t)outH + (size_t)outW * (size_t)(outH / 2u);
+    uint8_t *nv12 = (uint8_t *)malloc(frameBytes);
+    if (!cgImg || !nv12) {
+        free(nv12);
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:11 userInfo:@{
+                NSLocalizedDescriptionKey: @"Failed to allocate NV12 buffer for photo."
+            }];
+        }
+        return NO;
+    }
+
+    bool nonZero = false;
+    bool ok = vcam_render_cgimage_to_nv12(cgImg, outW, outH, nv12, &nonZero);
+    if (!ok || !nonZero) {
+        free(nv12);
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:12 userInfo:@{
+                NSLocalizedDescriptionKey: @"Photo decoded to an empty/black buffer."
+            }];
+        }
+        return NO;
+    }
+
+    NSString *tmpPath = [runDir stringByAppendingPathComponent:@".selected.vcm.tmp"];
+    int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        free(nv12);
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{
+                NSLocalizedDescriptionKey: @"Cannot open temporary VCM output file."
+            }];
+        }
+        return NO;
+    }
+
+    uint64_t rawEnd = (uint64_t)sizeof(vcam_vcm_header_t) + (uint64_t)frameBytes;
+    uint64_t ptsOffset = (rawEnd + 7ULL) & ~7ULL;
+    size_t padBytes = (size_t)(ptsOffset - rawEnd);
+    uint8_t zeros[8] = {0};
+    uint64_t pts0 = 0ULL;
+
+    vcam_vcm_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = VCAM_VCM_MAGIC;
+    hdr.width = outW;
+    hdr.height = outH;
+    hdr.frame_count = 1u;
+    hdr.is_video = 0u;
+    hdr.duration_ns = 0ULL;
+    hdr.frame_byte_size = (uint64_t)frameBytes;
+    hdr.pts_offset = ptsOffset;
+
+    BOOL writeOK = vcam_write_all(fd, &hdr, sizeof(hdr)) &&
+                   vcam_write_all(fd, nv12, frameBytes) &&
+                   (padBytes == 0 || vcam_write_all(fd, zeros, padBytes)) &&
+                   vcam_write_all(fd, &pts0, sizeof(pts0));
+    close(fd);
+
+    UIImage *preview = writeOK ? vcam_make_preview_from_nv12(nv12, outW, outH) : nil;
+    free(nv12);
+    if (!writeOK) {
+        unlink(tmpPath.fileSystemRepresentation);
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:13 userInfo:@{
+                NSLocalizedDescriptionKey: @"Disk write failed while saving photo."
+            }];
+        }
+        return NO;
+    }
+
+    NSString *summary = [NSString stringWithFormat:@"Photo (%ux%u NV12)", outW, outH];
+    if (!vcam_finalize_vcm_and_config(runDir, tmpPath, summary, preview, outErr)) {
+        unlink(tmpPath.fileSystemRepresentation);
+        return NO;
+    }
+    if (outSummary) *outSummary = summary;
+    if (outPreview) *outPreview = preview;
+    return YES;
+}
+
+static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
+                                      NSString *runDir,
+                                      void (^progressBlock)(NSString *status),
+                                      NSString **outSummary,
+                                      UIImage **outPreview,
+                                      NSError **outErr) {
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:videoURL options:nil];
+    AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+    if (!asset || !track) {
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:20 userInfo:@{
+                NSLocalizedDescriptionKey: @"No video track found in selected file."
+            }];
+        }
+        return NO;
+    }
+
+    int rotDeg = vcam_rotation_deg_from_transform(track.preferredTransform);
+    CGSize natSize = track.naturalSize;
+    uint32_t rawW = (uint32_t)llround(fabs(natSize.width));
+    uint32_t rawH = (uint32_t)llround(fabs(natSize.height));
+    uint32_t dispW = (rotDeg == 90 || rotDeg == 270) ? rawH : rawW;
+    uint32_t dispH = (rotDeg == 90 || rotDeg == 270) ? rawW : rawH;
+    double durSec = CMTimeGetSeconds(asset.duration);
+    if (!(durSec > 0.0) || isnan(durSec) || isinf(durSec)) durSec = 5.0;
+
+    /* Choose highest resolution/FPS fitting inside a 192 MB disk budget & <= 900 frames */
+    const uint64_t kMaxBytes = 192ULL * 1024ULL * 1024ULL;
+    const uint32_t kMaxFrames = 900u;
+    const uint32_t candSides[6] = { 1280u, 960u, 960u, 768u, 640u, 480u };
+    const double   candFps[6]   = {  30.0, 30.0, 24.0, 24.0, 20.0, 15.0 };
+
+    uint32_t outW = 480u, outH = 640u;
+    double targetFps = 15.0;
+    for (int i = 0; i < 6; i++) {
+        uint32_t cw = 0, ch = 0;
+        vcam_fit_even_box(dispW, dispH, candSides[i], &cw, &ch);
+        uint64_t fbytes = (uint64_t)cw * (uint64_t)ch + (uint64_t)cw * (uint64_t)(ch / 2u);
+        uint32_t estFrames = (uint32_t)ceil(durSec * candFps[i]);
+        if (estFrames < 1u) estFrames = 1u;
+        outW = cw;
+        outH = ch;
+        targetFps = candFps[i];
+        if (estFrames <= kMaxFrames && (uint64_t)estFrames * fbytes <= kMaxBytes) {
+            break;
+        }
+    }
+
+    size_t frameBytes = (size_t)outW * (size_t)outH + (size_t)outW * (size_t)(outH / 2u);
+    uint32_t maxFramesBySize = (uint32_t)(kMaxBytes / (uint64_t)frameBytes);
+    uint32_t maxFrames = maxFramesBySize < kMaxFrames ? maxFramesBySize : kMaxFrames;
+    if (maxFrames < 1u) maxFrames = 1u;
+    double minStepSec = 1.0 / targetFps;
+
+    uint8_t *nv12Frame = (uint8_t *)malloc(frameBytes);
+    uint64_t *ptsTable = (uint64_t *)calloc(maxFrames, sizeof(uint64_t));
+    if (!nv12Frame || !ptsTable) {
+        free(nv12Frame);
+        free(ptsTable);
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:21 userInfo:@{
+                NSLocalizedDescriptionKey: @"Out of memory allocating video transcoder buffer."
+            }];
+        }
+        return NO;
+    }
+
+    NSString *tmpPath = [runDir stringByAppendingPathComponent:@".selected.vcm.tmp"];
+    int fd = open(tmpPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        free(nv12Frame);
+        free(ptsTable);
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{
+                NSLocalizedDescriptionKey: @"Cannot create temporary VCM video file."
+            }];
+        }
+        return NO;
+    }
+
+    vcam_vcm_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    if (!vcam_write_all(fd, &hdr, sizeof(hdr))) {
+        close(fd);
+        unlink(tmpPath.fileSystemRepresentation);
+        free(nv12Frame);
+        free(ptsTable);
+        return NO;
+    }
+
+    uint32_t writtenFrames = 0u;
+    uint64_t lastPtsNs = 0ULL;
+    UIImage *firstPreview = nil;
+    NSMutableArray<NSString *> *attemptErrors = [NSMutableArray array];
+
+    /* Attempt 1: fast AVAssetReader -> 420f NV12 (hardware accelerated in foreground VCam.app) */
+    {
+        NSError *rErr = nil;
+        AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&rErr];
+        NSDictionary *pix = @{(NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)};
+        AVAssetReaderTrackOutput *out = reader ? [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:track outputSettings:pix] : nil;
+        if (reader && out && [reader canAddOutput:out]) {
+            out.alwaysCopiesSampleData = NO;
+            [reader addOutput:out];
+            if ([reader startReading]) {
+                double firstPts = -1.0;
+                double nextAcceptSec = -1.0;
+                while (writtenFrames < maxFrames) {
+                    @autoreleasepool {
+                        CMSampleBufferRef sample = [out copyNextSampleBuffer];
+                        if (!sample) break;
+                        CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
+                        double ptsSec = CMTIME_IS_NUMERIC(pts) ? CMTimeGetSeconds(pts) : 0.0;
+                        if (firstPts < 0.0) firstPts = ptsSec;
+                        double relSec = ptsSec - firstPts;
+                        if (relSec < 0.0) relSec = 0.0;
+
+                        if (nextAcceptSec < 0.0 || relSec + 0.002 >= nextAcceptSec) {
+                            CVImageBufferRef ib = CMSampleBufferGetImageBuffer(sample);
+                            if (ib && CVPixelBufferGetPlaneCount(ib) >= 2 &&
+                                CVPixelBufferLockBaseAddress(ib, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+                                const uint8_t *sY  = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(ib, 0);
+                                const uint8_t *sUV = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(ib, 1);
+                                size_t sYStr  = CVPixelBufferGetBytesPerRowOfPlane(ib, 0);
+                                size_t sUVStr = CVPixelBufferGetBytesPerRowOfPlane(ib, 1);
+                                uint32_t sW   = (uint32_t)CVPixelBufferGetWidth(ib);
+                                uint32_t sH   = (uint32_t)CVPixelBufferGetHeight(ib);
+
+                                bool transformed = vcam_nv12_transform_to_planes(
+                                    sY, sYStr, sUV, sUVStr, sW, sH,
+                                    nv12Frame, nv12Frame + (size_t)outW * (size_t)outH,
+                                    outW, outH, rotDeg, false
+                                );
+                                CVPixelBufferUnlockBaseAddress(ib, kCVPixelBufferLock_ReadOnly);
+
+                                if (transformed && vcam_write_all(fd, nv12Frame, frameBytes)) {
+                                    uint64_t pns = (uint64_t)(relSec * 1e9);
+                                    ptsTable[writtenFrames] = pns;
+                                    lastPtsNs = pns;
+                                    if (!firstPreview) {
+                                        firstPreview = vcam_make_preview_from_nv12(nv12Frame, outW, outH);
+                                    }
+                                    writtenFrames++;
+                                    nextAcceptSec = relSec + minStepSec;
+                                    if (progressBlock && (writtenFrames == 1u || (writtenFrames % 15u) == 0u)) {
+                                        int pct = (int)llround(fmin(100.0, (relSec / fmax(durSec, 0.1)) * 100.0));
+                                        progressBlock([NSString stringWithFormat:@"Importing video: %d%% (%u frames)...", pct, writtenFrames]);
+                                    }
+                                }
+                            }
+                        }
+                        CFRelease(sample);
+                    }
+                }
+                if (writtenFrames == 0u && reader.error) {
+                    [attemptErrors addObject:[NSString stringWithFormat:@"Reader420f: %@", reader.error.localizedDescription]];
+                }
+                [reader cancelReading];
+            } else if (reader.error) {
+                [attemptErrors addObject:[NSString stringWithFormat:@"Start420f: %@", reader.error.localizedDescription]];
+            }
+        } else if (rErr) {
+            [attemptErrors addObject:[NSString stringWithFormat:@"Init420f: %@", rErr.localizedDescription]];
+        }
+    }
+
+    /* Attempt 2 (fallback if 420f reader produced 0 frames): AVAssetImageGenerator -> CGImage -> NV12 */
+    if (writtenFrames == 0u) {
+        lseek(fd, (off_t)sizeof(vcam_vcm_header_t), SEEK_SET);
+        AVAssetImageGenerator *gen = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        gen.appliesPreferredTrackTransform = YES;
+        gen.requestedTimeToleranceBefore = kCMTimeZero;
+        gen.requestedTimeToleranceAfter = kCMTimeZero;
+        gen.maximumSize = CGSizeMake(outW, outH);
+
+        uint32_t totalSteps = (uint32_t)ceil(durSec * targetFps);
+        if (totalSteps < 1u) totalSteps = 1u;
+        if (totalSteps > maxFrames) totalSteps = maxFrames;
+
+        for (uint32_t i = 0; i < totalSteps; i++) {
+            @autoreleasepool {
+                double tSec = (double)i * minStepSec;
+                if (tSec > durSec) break;
+                CMTime req = CMTimeMakeWithSeconds(tSec, 600);
+                NSError *gErr = nil;
+                CGImageRef cg = [gen copyCGImageAtTime:req actualTime:NULL error:&gErr];
+                if (cg) {
+                    bool nonZero = false;
+                    if (vcam_render_cgimage_to_nv12(cg, outW, outH, nv12Frame, &nonZero) &&
+                        vcam_write_all(fd, nv12Frame, frameBytes)) {
+                        uint64_t pns = (uint64_t)(tSec * 1e9);
+                        ptsTable[writtenFrames] = pns;
+                        lastPtsNs = pns;
+                        if (!firstPreview) {
+                            firstPreview = vcam_make_preview_from_nv12(nv12Frame, outW, outH);
+                        }
+                        writtenFrames++;
+                        if (progressBlock && (writtenFrames == 1u || (writtenFrames % 10u) == 0u)) {
+                            int pct = (int)llround(((double)i / (double)totalSteps) * 100.0);
+                            progressBlock([NSString stringWithFormat:@"Fallback decode: %d%% (%u frames)...", pct, writtenFrames]);
+                        }
+                    }
+                    CGImageRelease(cg);
+                } else if (gErr && attemptErrors.count < 3) {
+                    [attemptErrors addObject:[NSString stringWithFormat:@"ImgGen: %@", gErr.localizedDescription]];
+                }
+            }
+        }
+    }
+
+    free(nv12Frame);
+
+    if (writtenFrames == 0u) {
+        close(fd);
+        unlink(tmpPath.fileSystemRepresentation);
+        free(ptsTable);
+        if (outErr) {
+            NSString *detail = attemptErrors.count
+                ? [attemptErrors componentsJoinedByString:@" | "]
+                : @"0 video frames could be decoded.";
+            *outErr = [NSError errorWithDomain:@"VCam" code:22 userInfo:@{
+                NSLocalizedDescriptionKey: detail
+            }];
+        }
+        return NO;
+    }
+
+    uint64_t rawEnd = (uint64_t)sizeof(vcam_vcm_header_t) + (uint64_t)writtenFrames * (uint64_t)frameBytes;
+    uint64_t ptsOffset = (rawEnd + 7ULL) & ~7ULL;
+    size_t padBytes = (size_t)(ptsOffset - rawEnd);
+    uint8_t zeros[8] = {0};
+
+    uint64_t stepNs = (uint64_t)(minStepSec * 1e9);
+    uint64_t totalDurNs = lastPtsNs + (stepNs > 0ULL ? stepNs : 33333333ULL);
+
+    hdr.magic = VCAM_VCM_MAGIC;
+    hdr.width = outW;
+    hdr.height = outH;
+    hdr.frame_count = writtenFrames;
+    hdr.is_video = (writtenFrames > 1u) ? 1u : 0u;
+    hdr.duration_ns = totalDurNs;
+    hdr.frame_byte_size = (uint64_t)frameBytes;
+    hdr.pts_offset = ptsOffset;
+
+    BOOL tailOK = (padBytes == 0 || vcam_write_all(fd, zeros, padBytes)) &&
+                  vcam_write_all(fd, ptsTable, (size_t)writtenFrames * sizeof(uint64_t));
+    BOOL headOK = tailOK && (pwrite(fd, &hdr, sizeof(hdr), 0) == (ssize_t)sizeof(hdr));
+    close(fd);
+    free(ptsTable);
+
+    if (!headOK) {
+        unlink(tmpPath.fileSystemRepresentation);
+        if (outErr) {
+            *outErr = [NSError errorWithDomain:@"VCam" code:23 userInfo:@{
+                NSLocalizedDescriptionKey: @"Failed writing VCM trailer/header."
+            }];
+        }
+        return NO;
+    }
+
+    NSString *summary = [NSString stringWithFormat:@"Video (%ux%u · %u frames · %.1fs)",
+                         outW, outH, writtenFrames, (double)totalDurNs / 1e9];
+    if (!vcam_finalize_vcm_and_config(runDir, tmpPath, summary, firstPreview, outErr)) {
+        unlink(tmpPath.fileSystemRepresentation);
+        return NO;
+    }
+    if (outSummary) *outSummary = summary;
+    if (outPreview) *outPreview = firstPreview;
+    return YES;
+}
+
 @interface VCamMainViewController : UIViewController <UIDocumentPickerDelegate, PHPickerViewControllerDelegate>
 @property (nonatomic, assign) int ctrlTok;
 @property (nonatomic, assign) int hbTok;
@@ -59,13 +653,19 @@ static NSString *vcam_media_state_label(uint8_t state) {
 @property (nonatomic, assign) int capD2Tok;
 @property (nonatomic, assign) int msdD1Tok;
 @property (nonatomic, assign) int msdD2Tok;
+@property (nonatomic, assign) BOOL isImporting;
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, strong) UILabel *mediaLabel;
 @property (nonatomic, strong) UILabel *diagLabel;
+@property (nonatomic, strong) UIImageView *previewImageView;
+@property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, strong) UISwitch *enableSwitch;
 @property (nonatomic, strong) UISwitch *pauseSwitch;
 @property (nonatomic, strong) UISwitch *mirrorSwitch;
+@property (nonatomic, strong) UISegmentedControl *rotationControl;
+@property (nonatomic, strong) UIButton *photosBtn;
+@property (nonatomic, strong) UIButton *filesBtn;
 @end
 
 @implementation VCamMainViewController
@@ -112,7 +712,7 @@ static NSString *vcam_media_state_label(uint8_t state) {
 
     UISwitch *sw = [[UISwitch alloc] init];
     sw.translatesAutoresizingMaskIntoConstraints = NO;
-    [sw addTarget:self action:@selector(controlSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [sw addTarget:self action:@selector(controlChanged:) forControlEvents:UIControlEventValueChanged];
     if (switchOut) *switchOut = sw;
 
     [row addSubview:lbl];
@@ -153,7 +753,7 @@ static NSString *vcam_media_state_label(uint8_t state) {
     UIStackView *stack = [[UIStackView alloc] init];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 14.0;
+    stack.spacing = 12.0;
     [scroll addSubview:stack];
 
     [NSLayoutConstraint activateConstraints:@[
@@ -161,15 +761,15 @@ static NSString *vcam_media_state_label(uint8_t state) {
         [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:16.0],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:14.0],
         [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:16.0],
         [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-16.0],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-24.0],
     ]];
 
     UILabel *header = [[UILabel alloc] init];
-    header.text = @"VCam Control (Out-of-Process)";
-    header.font = [UIFont systemFontOfSize:24.0 weight:UIFontWeightBold];
+    header.text = @"VCam Control (Zero-Codec)";
+    header.font = [UIFont systemFontOfSize:22.0 weight:UIFontWeightBold];
     header.textColor = UIColor.labelColor;
     [stack addArrangedSubview:header];
 
@@ -188,10 +788,10 @@ static NSString *vcam_media_state_label(uint8_t state) {
     cardStack.spacing = 10.0;
     [card addSubview:cardStack];
     [NSLayoutConstraint activateConstraints:@[
-        [cardStack.topAnchor constraintEqualToAnchor:card.topAnchor constant:14.0],
+        [cardStack.topAnchor constraintEqualToAnchor:card.topAnchor constant:12.0],
         [cardStack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14.0],
         [cardStack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14.0],
-        [cardStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14.0],
+        [cardStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12.0],
     ]];
 
     UISwitch *enSw = nil, *paSw = nil, *miSw = nil;
@@ -201,18 +801,49 @@ static NSString *vcam_media_state_label(uint8_t state) {
     self.enableSwitch = enSw;
     self.pauseSwitch = paSw;
     self.mirrorSwitch = miSw;
+
+    UILabel *rotLbl = [[UILabel alloc] init];
+    rotLbl.text = @"Rotation (adjust if camera preview is sideways)";
+    rotLbl.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    rotLbl.textColor = UIColor.secondaryLabelColor;
+    [cardStack addArrangedSubview:rotLbl];
+
+    self.rotationControl = [[UISegmentedControl alloc] initWithItems:@[@"0°", @"90°", @"180°", @"270°"]];
+    self.rotationControl.selectedSegmentIndex = 0;
+    [self.rotationControl addTarget:self action:@selector(controlChanged:) forControlEvents:UIControlEventValueChanged];
+    [cardStack addArrangedSubview:self.rotationControl];
     [stack addArrangedSubview:card];
 
+    /* Live decoded preview confirms frames are non-black before opening Camera */
+    self.previewImageView = [[UIImageView alloc] init];
+    self.previewImageView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.previewImageView.contentMode = UIViewContentModeScaleAspectFit;
+    self.previewImageView.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    self.previewImageView.layer.cornerRadius = 12.0;
+    self.previewImageView.clipsToBounds = YES;
+    [self.previewImageView.heightAnchor constraintEqualToConstant:150.0].active = YES;
+    [stack addArrangedSubview:self.previewImageView];
+
+    UIStackView *statusRow = [[UIStackView alloc] init];
+    statusRow.axis = UILayoutConstraintAxisHorizontal;
+    statusRow.spacing = 8.0;
+    statusRow.alignment = UIStackViewAlignmentCenter;
+    self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    self.spinner.hidesWhenStopped = YES;
     self.mediaLabel = [[UILabel alloc] init];
-    self.mediaLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightRegular];
+    self.mediaLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
     self.mediaLabel.textColor = UIColor.secondaryLabelColor;
     self.mediaLabel.numberOfLines = 0;
-    [stack addArrangedSubview:self.mediaLabel];
+    [statusRow addArrangedSubview:self.spinner];
+    [statusRow addArrangedSubview:self.mediaLabel];
+    [stack addArrangedSubview:statusRow];
 
-    [stack addArrangedSubview:[self buildModernButtonWithTitle:@"Select from Photos (Gallery)" filled:YES action:@selector(pickFromPhotosTapped)]];
+    self.photosBtn = [self buildModernButtonWithTitle:@"Select from Photos (Gallery)" filled:YES action:@selector(pickFromPhotosTapped)];
+    [stack addArrangedSubview:self.photosBtn];
 
+    self.filesBtn = [self buildModernButtonWithTitle:@"From Files" filled:NO action:@selector(pickFromFilesTapped)];
     UIStackView *btnRow = [[UIStackView alloc] initWithArrangedSubviews:@[
-        [self buildModernButtonWithTitle:@"From Files" filled:NO action:@selector(pickFromFilesTapped)],
+        self.filesBtn,
         [self buildModernButtonWithTitle:@"Clear Media" filled:NO action:@selector(clearMediaTapped)],
     ]];
     btnRow.axis = UILayoutConstraintAxisHorizontal;
@@ -228,6 +859,7 @@ static NSString *vcam_media_state_label(uint8_t state) {
     self.diagLabel.numberOfLines = 0;
     [stack addArrangedSubview:self.diagLabel];
 
+    [self loadSavedPreview];
     [self syncSwitchesFromNotify];
     [self refreshStatus];
 
@@ -249,12 +881,33 @@ static NSString *vcam_media_state_label(uint8_t state) {
     }];
 }
 
+- (void)loadSavedPreview {
+    NSString *previewPath = [vcam_app_run_dir() stringByAppendingPathComponent:@"preview.jpg"];
+    self.previewImageView.image = [UIImage imageWithContentsOfFile:previewPath];
+}
+
+- (void)setImportBusy:(BOOL)busy message:(NSString *)msg {
+    self.isImporting = busy;
+    self.photosBtn.enabled = !busy;
+    self.filesBtn.enabled = !busy;
+    if (busy) {
+        [self.spinner startAnimating];
+    } else {
+        [self.spinner stopAnimating];
+    }
+    if (msg.length > 0) {
+        self.mediaLabel.text = msg;
+    }
+}
+
 - (void)syncSwitchesFromNotify {
     uint64_t ctrl = 0;
     if (self.ctrlTok != NOTIFY_TOKEN_INVALID) notify_get_state(self.ctrlTok, &ctrl);
     self.enableSwitch.on = (ctrl & VCAM_CTRL_ENABLED) != 0;
     self.pauseSwitch.on  = (ctrl & VCAM_CTRL_PAUSED) != 0;
     self.mirrorSwitch.on = (ctrl & VCAM_CTRL_MIRROR_HORIZ) != 0;
+    NSInteger rotIdx = (NSInteger)((ctrl & VCAM_CTRL_ROT_MASK) >> VCAM_CTRL_ROT_SHIFT);
+    if (rotIdx >= 0 && rotIdx < 4) self.rotationControl.selectedSegmentIndex = rotIdx;
 }
 
 - (void)pushControlFlags {
@@ -262,6 +915,10 @@ static NSString *vcam_media_state_label(uint8_t state) {
     if (self.enableSwitch.isOn) flags |= VCAM_CTRL_ENABLED;
     if (self.pauseSwitch.isOn)  flags |= VCAM_CTRL_PAUSED;
     if (self.mirrorSwitch.isOn) flags |= VCAM_CTRL_MIRROR_HORIZ;
+    NSInteger rotIdx = self.rotationControl.selectedSegmentIndex;
+    if (rotIdx >= 0 && rotIdx < 4) {
+        flags |= ((uint64_t)rotIdx << VCAM_CTRL_ROT_SHIFT);
+    }
     if (self.ctrlTok != NOTIFY_TOKEN_INVALID) {
         notify_set_state(self.ctrlTok, flags);
     }
@@ -274,13 +931,14 @@ static NSString *vcam_media_state_label(uint8_t state) {
     });
 }
 
-- (void)controlSwitchChanged:(UISwitch *)sender {
+- (void)controlChanged:(id)sender {
     (void)sender;
     [self pushControlFlags];
     [self refreshStatus];
 }
 
 - (void)pickFromPhotosTapped {
+    if (self.isImporting) return;
     PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
     config.selectionLimit = 1;
     config.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCurrent;
@@ -294,6 +952,7 @@ static NSString *vcam_media_state_label(uint8_t state) {
 }
 
 - (void)pickFromFilesTapped {
+    if (self.isImporting) return;
     NSArray<UTType *> *types = @[UTTypeImage, UTTypeMovie];
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
     picker.delegate = self;
@@ -301,107 +960,14 @@ static NSString *vcam_media_state_label(uint8_t state) {
     [self presentViewController:picker animated:YES completion:nil];
 }
 
-- (BOOL)importMediaFromURL:(NSURL *)sourceURL fallbackExt:(NSString *)fallbackExt error:(NSError **)outErr {
-    if (!sourceURL) return NO;
-
-    BOOL scoped = [sourceURL startAccessingSecurityScopedResource];
-    NSError *err = nil;
+- (void)clearMediaTapped {
+    if (self.isImporting) return;
     NSString *runDir = vcam_app_run_dir();
     NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL ok = [fm createDirectoryAtPath:runDir
-            withIntermediateDirectories:YES
-                             attributes:@{NSFilePosixPermissions: @0755}
-                                  error:&err];
-    if (ok) {
-        chmod(runDir.fileSystemRepresentation, 0755);
-        NSString *ext = sourceURL.pathExtension.lowercaseString;
-        if (ext.length == 0) ext = fallbackExt.length ? fallbackExt : @"mp4";
-        NSString *fileName = [NSString stringWithFormat:@"selected.%@", ext];
-        NSString *destPath = [runDir stringByAppendingPathComponent:fileName];
-
-        /* Remove any previous selected.* file so stale media does not accumulate */
-        for (NSString *entry in ([fm contentsOfDirectoryAtPath:runDir error:nil] ?: @[])) {
-            if ([entry hasPrefix:@"selected."]) {
-                [fm removeItemAtPath:[runDir stringByAppendingPathComponent:entry] error:nil];
-            }
-        }
-
-        ok = [fm copyItemAtURL:sourceURL
-                         toURL:[NSURL fileURLWithPath:destPath]
-                         error:&err];
-        if (ok) {
-            chmod(destPath.fileSystemRepresentation, 0644);
-            NSString *cfgPath = [runDir stringByAppendingPathComponent:@"active.plist"];
-            /* Store only relative filename so selection survives RootHide .jbroot-* re-randomization */
-            NSDictionary *cfg = @{@"mediaFile": fileName};
-            ok = [cfg writeToFile:cfgPath atomically:YES];
-            if (ok) {
-                chmod(cfgPath.fileSystemRepresentation, 0644);
-            }
-        }
-    }
-    if (scoped) [sourceURL stopAccessingSecurityScopedResource];
-    if (outErr) *outErr = err;
-    return ok;
-}
-
-- (void)finishMediaImportSuccess:(BOOL)ok error:(NSError *)err {
-    if (ok) {
-        self.enableSwitch.on = YES;
-        self.pauseSwitch.on = NO;
-        [self pushControlFlags];
-        [self postReloadDoubleTap];
-    } else {
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Import Failed"
-                                                                       message:err.localizedDescription ?: @"Could not copy selected file."
-                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
-    }
-    [self refreshStatus];
-}
-
-- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
-    [picker dismissViewControllerAnimated:YES completion:nil];
-    PHPickerResult *result = results.firstObject;
-    if (!result) return;
-
-    NSItemProvider *provider = result.itemProvider;
-    NSString *typeId = nil;
-    NSString *fallbackExt = @"jpg";
-    if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
-        typeId = UTTypeMovie.identifier;
-        fallbackExt = @"mov";
-    } else if ([provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
-        typeId = UTTypeImage.identifier;
-        fallbackExt = @"jpg";
-    } else {
-        typeId = provider.registeredTypeIdentifiers.firstObject;
-    }
-    if (!typeId) return;
-
-    self.mediaLabel.text = @"Importing media from Photos...";
-    __weak typeof(self) weakSelf = self;
-    [provider loadFileRepresentationForTypeIdentifier:typeId completionHandler:^(NSURL *url, NSError *loadErr) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-
-        NSError *importErr = loadErr;
-        BOOL ok = NO;
-        if (url && !loadErr) {
-            /* Must copy synchronously before completionHandler returns and iOS deletes temp url */
-            ok = [strongSelf importMediaFromURL:url fallbackExt:fallbackExt error:&importErr];
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [strongSelf finishMediaImportSuccess:ok error:importErr];
-        });
-    }];
-}
-
-- (void)clearMediaTapped {
-    NSString *runDir = vcam_app_run_dir();
-    NSString *cfgPath = [runDir stringByAppendingPathComponent:@"active.plist"];
-    [[NSFileManager defaultManager] removeItemAtPath:cfgPath error:nil];
+    [fm removeItemAtPath:[runDir stringByAppendingPathComponent:@"active.plist"] error:nil];
+    [fm removeItemAtPath:[runDir stringByAppendingPathComponent:@"selected.vcm"] error:nil];
+    [fm removeItemAtPath:[runDir stringByAppendingPathComponent:@"preview.jpg"] error:nil];
+    self.previewImageView.image = nil;
     [self postReloadDoubleTap];
     [self refreshStatus];
 }
@@ -415,14 +981,200 @@ static NSString *vcam_media_state_label(uint8_t state) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)completeImportOK:(BOOL)ok summary:(NSString *)summary preview:(UIImage *)preview error:(NSError *)err {
+    [self setImportBusy:NO message:nil];
+    if (ok) {
+        if (preview) self.previewImageView.image = preview;
+        self.enableSwitch.on = YES;
+        self.pauseSwitch.on = NO;
+        [self pushControlFlags];
+        [self postReloadDoubleTap];
+        if (summary.length > 0) {
+            self.mediaLabel.text = [NSString stringWithFormat:@"Active media: %@", summary];
+        }
+    } else {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Import Failed"
+                                                                       message:err.localizedDescription ?: @"Could not decode selected media."
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }
+    [self refreshStatus];
+}
+
+- (void)startPhotoImportWithImage:(UIImage *)img {
+    NSString *runDir = vcam_app_run_dir();
+    [[NSFileManager defaultManager] createDirectoryAtPath:runDir
+                              withIntermediateDirectories:YES
+                                               attributes:@{NSFilePosixPermissions: @0755}
+                                                    error:nil];
+    chmod(runDir.fileSystemRepresentation, 0755);
+
+    [self setImportBusy:YES message:@"Encoding photo to NV12..."];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *summary = nil;
+        UIImage *preview = nil;
+        NSError *err = nil;
+        BOOL ok = vcam_write_vcm_from_uiimage(img, runDir, &summary, &preview, &err);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf) {
+                [strongSelf completeImportOK:ok summary:summary preview:preview error:err];
+            }
+        });
+    });
+}
+
+- (void)startVideoImportFromCopiedPath:(NSString *)tempVideoPath {
+    NSString *runDir = vcam_app_run_dir();
+    [self setImportBusy:YES message:@"Decoding video frames (0%)..."];
+    UIBackgroundTaskIdentifier bgTask = [[UIApplication sharedApplication] beginBackgroundTaskWithExpirationHandler:nil];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *summary = nil;
+        UIImage *preview = nil;
+        NSError *err = nil;
+        BOOL ok = vcam_write_vcm_from_video(
+            [NSURL fileURLWithPath:tempVideoPath],
+            runDir,
+            ^(NSString *status) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) s = weakSelf;
+                    if (s && s.isImporting) s.mediaLabel.text = status;
+                });
+            },
+            &summary,
+            &preview,
+            &err
+        );
+        [[NSFileManager defaultManager] removeItemAtPath:tempVideoPath error:nil];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf) {
+                [strongSelf completeImportOK:ok summary:summary preview:preview error:err];
+            }
+            if (bgTask != UIBackgroundTaskInvalid) {
+                [[UIApplication sharedApplication] endBackgroundTask:bgTask];
+            }
+        });
+    });
+}
+
+- (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    PHPickerResult *result = results.firstObject;
+    if (!result) return;
+
+    NSItemProvider *provider = result.itemProvider;
+    __weak typeof(self) weakSelf = self;
+
+    if ([provider hasItemConformingToTypeIdentifier:UTTypeMovie.identifier]) {
+        [self setImportBusy:YES message:@"Copying video from Photos..."];
+        [provider loadFileRepresentationForTypeIdentifier:UTTypeMovie.identifier completionHandler:^(NSURL *url, NSError *loadErr) {
+            NSString *runDir = vcam_app_run_dir();
+            [[NSFileManager defaultManager] createDirectoryAtPath:runDir
+                                      withIntermediateDirectories:YES
+                                                       attributes:@{NSFilePosixPermissions: @0755}
+                                                            error:nil];
+            chmod(runDir.fileSystemRepresentation, 0755);
+
+            NSError *copyErr = loadErr;
+            NSString *tmpVideo = nil;
+            if (url && !loadErr) {
+                NSString *ext = url.pathExtension.lowercaseString.length ? url.pathExtension.lowercaseString : @"mov";
+                tmpVideo = [runDir stringByAppendingPathComponent:[NSString stringWithFormat:@".import_src.%@", ext]];
+                [[NSFileManager defaultManager] removeItemAtPath:tmpVideo error:nil];
+                if (![[NSFileManager defaultManager] copyItemAtURL:url toURL:[NSURL fileURLWithPath:tmpVideo] error:&copyErr]) {
+                    tmpVideo = nil;
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                if (tmpVideo) {
+                    [strongSelf startVideoImportFromCopiedPath:tmpVideo];
+                } else {
+                    [strongSelf completeImportOK:NO summary:nil preview:nil error:copyErr];
+                }
+            });
+        }];
+        return;
+    }
+
+    /* Photos: prefer PhotosUIService-decoded UIImage so HEIC/ProRAW/LivePhoto never hit daemon codecs */
+    if ([provider canLoadObjectOfClass:[UIImage class]]) {
+        [self setImportBusy:YES message:@"Loading photo from Photos..."];
+        [provider loadObjectOfClass:[UIImage class] completionHandler:^(id<NSItemProviderReading> obj, NSError *loadErr) {
+            UIImage *img = [obj isKindOfClass:[UIImage class]] ? (UIImage *)obj : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                if (img) {
+                    [strongSelf startPhotoImportWithImage:img];
+                } else {
+                    [strongSelf completeImportOK:NO summary:nil preview:nil error:loadErr];
+                }
+            });
+        }];
+        return;
+    }
+
+    if ([provider hasItemConformingToTypeIdentifier:UTTypeImage.identifier]) {
+        [self setImportBusy:YES message:@"Loading image file..."];
+        [provider loadFileRepresentationForTypeIdentifier:UTTypeImage.identifier completionHandler:^(NSURL *url, NSError *loadErr) {
+            UIImage *img = (url && !loadErr) ? [UIImage imageWithContentsOfFile:url.path] : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (!strongSelf) return;
+                if (img) {
+                    [strongSelf startPhotoImportWithImage:img];
+                } else {
+                    [strongSelf completeImportOK:NO summary:nil preview:nil error:loadErr];
+                }
+            });
+        }];
+    }
+}
+
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     (void)controller;
     NSURL *sourceURL = urls.firstObject;
     if (!sourceURL) return;
 
-    NSError *err = nil;
-    BOOL ok = [self importMediaFromURL:sourceURL fallbackExt:@"mp4" error:&err];
-    [self finishMediaImportSuccess:ok error:err];
+    BOOL scoped = [sourceURL startAccessingSecurityScopedResource];
+    NSString *ext = sourceURL.pathExtension.lowercaseString;
+    if ([@[@"mp4", @"mov", @"m4v"] containsObject:ext]) {
+        NSString *runDir = vcam_app_run_dir();
+        [[NSFileManager defaultManager] createDirectoryAtPath:runDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:@{NSFilePosixPermissions: @0755}
+                                                        error:nil];
+        chmod(runDir.fileSystemRepresentation, 0755);
+        NSString *tmpVideo = [runDir stringByAppendingPathComponent:[NSString stringWithFormat:@".import_src.%@", ext]];
+        [[NSFileManager defaultManager] removeItemAtPath:tmpVideo error:nil];
+        NSError *copyErr = nil;
+        BOOL copied = [[NSFileManager defaultManager] copyItemAtURL:sourceURL toURL:[NSURL fileURLWithPath:tmpVideo] error:&copyErr];
+        if (scoped) [sourceURL stopAccessingSecurityScopedResource];
+        if (copied) {
+            [self startVideoImportFromCopiedPath:tmpVideo];
+        } else {
+            [self completeImportOK:NO summary:nil preview:nil error:copyErr];
+        }
+    } else {
+        UIImage *img = [UIImage imageWithContentsOfFile:sourceURL.path];
+        if (scoped) [sourceURL stopAccessingSecurityScopedResource];
+        if (img) {
+            [self startPhotoImportWithImage:img];
+        } else {
+            NSError *err = [NSError errorWithDomain:@"VCam" code:15 userInfo:@{
+                NSLocalizedDescriptionKey: @"Selected file is not a readable image."
+            }];
+            [self completeImportOK:NO summary:nil preview:nil error:err];
+        }
+    }
 }
 
 - (void)refreshStatus {
@@ -440,15 +1192,19 @@ static NSString *vcam_media_state_label(uint8_t state) {
     vcam_diag1_t msd1 = vcam_unpack_diag1(msd1Raw);
     vcam_diag2_t msd2 = vcam_unpack_diag2(msd2Raw);
 
-    self.badgeLabel.text = vcamdAlive ? @"vcamd: ALIVE (out-of-process)" : @"vcamd: DOWN (check LaunchDaemon)";
+    self.badgeLabel.text = vcamdAlive ? @"vcamd: ALIVE (zero-codec daemon)" : @"vcamd: DOWN (check LaunchDaemon)";
     self.badgeLabel.textColor = vcamdAlive ? UIColor.systemGreenColor : UIColor.systemRedColor;
 
-    NSString *cfgPath = [vcam_app_run_dir() stringByAppendingPathComponent:@"active.plist"];
-    NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:cfgPath];
-    NSString *mediaFile = [cfg[@"mediaFile"] isKindOfClass:[NSString class]] ? cfg[@"mediaFile"] : @"";
-    self.mediaLabel.text = mediaFile.length
-        ? [NSString stringWithFormat:@"Active media: %@", mediaFile]
-        : @"Active media: none selected";
+    if (!self.isImporting) {
+        NSString *cfgPath = [vcam_app_run_dir() stringByAppendingPathComponent:@"active.plist"];
+        NSDictionary *cfg = [NSDictionary dictionaryWithContentsOfFile:cfgPath];
+        NSString *summary = [cfg[@"summary"] isKindOfClass:[NSString class]] ? cfg[@"summary"] : nil;
+        NSString *mediaFile = [cfg[@"mediaFile"] isKindOfClass:[NSString class]] ? cfg[@"mediaFile"] : @"";
+        NSString *display = summary.length ? summary : mediaFile;
+        self.mediaLabel.text = display.length
+            ? [NSString stringWithFormat:@"Active media: %@", display]
+            : @"Active media: none selected";
+    }
 
     self.diagLabel.text = [NSString stringWithFormat:
         @"Run dir: %@\n"

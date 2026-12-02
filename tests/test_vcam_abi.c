@@ -171,6 +171,41 @@ static void test_headless_publishers(void) {
     vcam_publish_nv12_transformed_to_shm(arena, src_y, 4, src_uv, 4, 4, 2, 2544, 1432, 0, false, 7777ULL);
     assert(vcam_shm_copy_nv12_to_planes(arena, out_y, 4, out_uv, 4, 4, 4) == true);
 
+    /* 4. Control rotation bitfield & VCM container validation + VFR frame selector */
+    assert(vcam_ctrl_rotation_deg(0ULL) == 0);
+    assert(vcam_ctrl_rotation_deg(1ULL << VCAM_CTRL_ROT_SHIFT) == 90);
+    assert(vcam_ctrl_rotation_deg(2ULL << VCAM_CTRL_ROT_SHIFT) == 180);
+    assert(vcam_ctrl_rotation_deg(3ULL << VCAM_CTRL_ROT_SHIFT) == 270);
+
+    /* Build a valid 3-frame 4x4 VCM container in memory */
+    const uint32_t vw = 4, vh = 4, nframes = 3;
+    const uint64_t fbytes = vw * vh + vw * (vh / 2u); /* 24 bytes */
+    const uint64_t pts_off = (sizeof(vcam_vcm_header_t) + nframes * fbytes + 7ULL) & ~7ULL;
+    const size_t total_sz = (size_t)(pts_off + nframes * sizeof(uint64_t));
+    uint8_t *vcm = (uint8_t *)calloc(1, total_sz);
+    assert(vcm != NULL);
+    vcam_vcm_header_t *hdr = (vcam_vcm_header_t *)vcm;
+    hdr->magic = VCAM_VCM_MAGIC;
+    hdr->width = vw;
+    hdr->height = vh;
+    hdr->frame_count = nframes;
+    hdr->is_video = 1;
+    hdr->duration_ns = 300000000ULL; /* 300ms */
+    hdr->frame_byte_size = fbytes;
+    hdr->pts_offset = pts_off;
+    uint64_t *pts = (uint64_t *)(void *)(vcm + pts_off);
+    pts[0] = 0ULL;
+    pts[1] = 100000000ULL;
+    pts[2] = 200000000ULL;
+    assert(vcam_vcm_validate(vcm, total_sz) == true);
+    assert(vcam_vcm_validate(vcm, total_sz - 1) == false);
+    assert(vcam_vcm_select_frame(hdr, pts, 0ULL) == 0u);
+    assert(vcam_vcm_select_frame(hdr, pts, 99999999ULL) == 0u);
+    assert(vcam_vcm_select_frame(hdr, pts, 100000000ULL) == 1u);
+    assert(vcam_vcm_select_frame(hdr, pts, 250000000ULL) == 2u);
+    assert(vcam_vcm_select_frame(hdr, pts, 410000000ULL) == 1u); /* wraps mod 300ms -> 110ms */
+    free(vcm);
+
     free(arena);
 }
 
