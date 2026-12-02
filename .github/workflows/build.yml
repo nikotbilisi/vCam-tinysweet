@@ -248,8 +248,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "$HOME/theos/toolchain/linux/iphone/bin" >> "$GITHUB_PATH"
-          ls -la "$HOME/theos/toolchain/linux/iphone/bin" | head -n 40
+          TC_BIN="$HOME/theos/toolchain/linux/iphone/bin"
+          echo "$TC_BIN" >> "$GITHUB_PATH"
+          "$TC_BIN/clang" --version
+          test -x "$TC_BIN/ldid"
 
       - name: Build ${{ matrix.scheme }} DEB with strict -Werror flags
         shell: bash
