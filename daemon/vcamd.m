@@ -190,16 +190,17 @@ static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
     if (framePeriodNs < 8000000ULL) framePeriodNs = 8000000ULL;
     uint64_t myGen = atomic_fetch_add_explicit(&gStreamGen, 1ULL, memory_order_acq_rel) + 1ULL;
 
-    /* Convert path to vroot path if running under RootHide .jbroot-* */
+    /* Support both physical jbroot path and RootHide vroot-relative path automatically */
     NSString *jbRoot = vcamd_jb_root();
-    NSString *ffInput = videoPath;
+    NSString *vrootInput = videoPath;
     if ([jbRoot containsString:@".jbroot-"]) {
         if ([videoPath hasPrefix:jbRoot]) {
-            ffInput = [videoPath substringFromIndex:jbRoot.length];
+            vrootInput = [videoPath substringFromIndex:jbRoot.length];
         } else if (![videoPath hasPrefix:@"/rootfs/"]) {
-            ffInput = [@"/rootfs" stringByAppendingString:videoPath];
+            vrootInput = [@"/rootfs" stringByAppendingString:videoPath];
         }
     }
+    NSString *ffLogPath = [[videoPath stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"ffmpeg.log"];
 
     dispatch_async(gStreamQ, ^{
         @autoreleasepool {
@@ -224,14 +225,17 @@ static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
             gLastFfRot = -1;
             pthread_mutex_unlock(&gStreamLock);
 
+            bool tryAltPath = false;
             while (atomic_load_explicit(&gStreamGen, memory_order_acquire) == myGen) {
+                NSString *curInput = tryAltPath ? vrootInput : videoPath;
                 int pfd[2];
                 if (pipe(pfd) != 0) break;
 
                 posix_spawn_file_actions_t actions;
                 posix_spawn_file_actions_init(&actions);
                 posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
-                posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+                posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, ffLogPath.fileSystemRepresentation,
+                                                 O_WRONLY | O_CREAT | O_TRUNC, 0644);
                 posix_spawn_file_actions_addclose(&actions, pfd[0]);
                 posix_spawn_file_actions_addclose(&actions, pfd[1]);
 
@@ -244,7 +248,7 @@ static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
                     (char *)"-v", (char *)"error",
                     (char *)"-threads", (char *)"4",
                     (char *)"-stream_loop", (char *)"-1",
-                    (char *)"-i", (char *)ffInput.fileSystemRepresentation,
+                    (char *)"-i", (char *)curInput.fileSystemRepresentation,
                     (char *)"-an", (char *)"-sn", (char *)"-dn",
                     (char *)"-vf", (char *)vfStr.UTF8String,
                     (char *)"-f", (char *)"rawvideo",
@@ -342,6 +346,10 @@ static void vcamd_launch_ffmpeg_stream(vcam_shm_arena_t *arena,
 
                 if (atomic_load_explicit(&gStreamGen, memory_order_acquire) != myGen) break;
                 if (framesRead == 0) {
+                    if (!tryAltPath && ![vrootInput isEqualToString:videoPath]) {
+                        tryAltPath = true;
+                        continue;
+                    }
                     atomic_store_explicit(&arena->media_state, VCAM_MEDIA_DECODE_ERR, memory_order_release);
                     break;
                 }
@@ -494,6 +502,7 @@ int main(void) {
                 return;
             }
 
+            (void)madvise(mapped, fileSz, MADV_SEQUENTIAL);
             vcmMap = (uint8_t *)mapped;
             vcmMapSize = fileSz;
             const vcam_vcm_header_t *hdr = (const vcam_vcm_header_t *)(const void *)vcmMap;

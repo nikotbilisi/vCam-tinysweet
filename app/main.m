@@ -55,7 +55,11 @@ static NSString *vcam_find_ffmpeg_path(void) {
         @"/usr/bin/ffmpeg"
     ];
     for (NSString *cand in candidates) {
-        if (access(cand.fileSystemRepresentation, X_OK) == 0) {
+        /* Use stat() instead of access(..., X_OK): iOS App Sandbox blocks process-exec X_OK checks */
+        struct stat st;
+        if (stat(cand.fileSystemRepresentation, &st) == 0 &&
+            S_ISREG(st.st_mode) &&
+            (st.st_mode & 0111) != 0) {
             return cand;
         }
     }
@@ -636,7 +640,9 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
     double durSec = CMTimeGetSeconds(asset.duration);
     if (!(durSec > 0.0) || isnan(durSec) || isinf(durSec)) durSec = 5.0;
 
-    const uint64_t kMaxBytes = 512ULL * 1024ULL * 1024ULL;
+    /* VCM is lazily mmap'd by vcamd (clean file pages, not anonymous RAM): allow up to 1.5 GB
+     * so 10-16s Full HD 1080x1920 @ 30fps stays 100% original resolution & FPS even without ffmpeg. */
+    const uint64_t kMaxBytes = 1536ULL * 1024ULL * 1024ULL;
     const uint32_t kMaxFrames = 1200u;
     const uint32_t candSides[9] = { 1920u, 1920u, 1440u, 1440u, 1280u, 1280u, 1080u, 960u, 720u };
     const double   candFps[9]   = {  30.0,  24.0,  30.0,  24.0,  30.0,  24.0,  24.0, 24.0, 20.0 };
@@ -759,7 +765,12 @@ static BOOL vcam_write_vcm_from_video(NSURL *videoURL,
                                         firstPreview = vcam_make_preview_from_nv12(nv12Frame, outW, outH);
                                     }
                                     writtenFrames++;
-                                    nextAcceptSec = relSec + minStepSec;
+                                    if (nextAcceptSec < 0.0) {
+                                        nextAcceptSec = relSec + minStepSec;
+                                    } else {
+                                        nextAcceptSec += minStepSec;
+                                        if (nextAcceptSec < relSec) nextAcceptSec = relSec + minStepSec;
+                                    }
                                     if (progressBlock && (writtenFrames == 1u || (writtenFrames % 15u) == 0u)) {
                                         int pct = (int)llround(fmin(100.0, (relSec / fmax(durSec, 0.1)) * 100.0));
                                         progressBlock([NSString stringWithFormat:@"Importing video: %d%% (%u frames)...", pct, writtenFrames]);
